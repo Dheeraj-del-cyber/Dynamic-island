@@ -1,0 +1,97 @@
+{
+  "appearance": {
+    "frosted_glass": false,
+    "liquid_glass": true,
+    "bg_color": "#161B28",
+    "bg_opacity": 152,
+    "border_color": "#FFFFFF",
+    "border_opacity": 185,
+    "border_width": 1.35,
+    "text_color": "#FFFFFF",
+    "muted_text_color": "#E2E6F2",
+    "accent_color": "#0A84FF",
+    "tile_bg_color": "#FFFFFF",
+    "tile_bg_opacity": 32,
+    "tile_hover_color": "#FFFFFF",
+    "tile_hover_opacity": 68,
+    "font_family": "Segoe UI",
+    "collapsed_width": 196,
+    "collapsed_height": 34,
+    "expanded_width": 512,
+    "expanded_height": 146,
+    "corner_radius_collapsed": 17,
+    "corner_radius_expanded": 30,
+    "top_margin": 8,
+    "horizontal_offset": 0,
+    "show_mini_dots_collapsed": true,
+    "collapsed_font_size": 11
+  },
+  "clock": {
+    "use_24h": false,
+    "show_seconds": false,
+    "show_date_on_expand": true,
+    "date_format": "%a, %b %d",
+    "show_battery": true
+  },
+  "behavior": {
+    "expand_on_hover": true,
+    "hover_delay_ms": 0,
+    "collapse_delay_ms": 160,
+    "animation_duration_ms": 240,
+    "animation_style": "spring",
+    "always_on_top": true,
+    "hide_in_fullscreen": true,
+    "launch_at_startup": false,
+    "screen_index": 0
+  },
+  "tabs": [
+    {
+      "id": "chrome",
+      "label": "Chrome",
+      "icon": "🌐",
+      "color": "#4285F4",
+      "action_type": "app",
+      "target": "chrome"
+    },
+    {
+      "id": "chatgpt",
+      "label": "ChatGPT",
+      "icon": "✨",
+      "color": "#10A37F",
+      "action_type": "chrome_url",
+      "target": "https://chatgpt.com"
+    },
+    {
+      "id": "antigravity",
+      "label": "Antigravity",
+      "icon": "◈",
+      "color": "#4F8EF7",
+      "action_type": "app",
+      "target": "C:\\Users\\Dheeraj\\AppData\\Local\\Programs\\Antigravity IDE\\Antigravity IDE.exe"
+    },
+    {
+      "id": "youtube",
+      "label": "YouTube",
+      "icon": "▶",
+      "color": "#FF2D55",
+      "action_type": "chrome_url",
+      "target": "https://www.youtube.com"
+    },
+    {
+      "id": "github",
+      "label": "GitHub",
+      "icon": "⌥",
+      "color": "#A2845E",
+      "action_type": "chrome_url",
+      "target": "https://github.com"
+    },
+    {
+      "id": "terminal",
+      "label": "Terminal",
+      "icon": ">_",
+      "color": "#34C759",
+      "action_type": "app",
+      "target": "wt"
+    }
+  ]
+}

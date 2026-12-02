@@ -1,0 +1,180 @@
+"""Entry point for the lightweight Windows Dynamic Island application."""
+
+from __future__ import annotations
+
+import ctypes
+from pathlib import Path
+import sys
+
+from PyQt6.QtCore import QPointF, Qt
+from PyQt6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap
+from PyQt6.QtWidgets import QApplication, QDialog, QMenu, QSystemTrayIcon
+
+from config import CONFIG_PATH, load_config, save_config
+from island_widget import DynamicIslandWidget
+from settings_dialog import SettingsDialog, TabEditorDialog
+
+MUTEX_NAME = "Local\\DheerajDynamicIslandSingletonMutex"
+
+
+def _create_tray_icon() -> QIcon:
+    """Generate a crisp Dynamic Island tray icon in memory (zero image asset files)."""
+    pm = QPixmap(64, 64)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QColor("#0B0B10"))
+    p.drawRoundedRect(4, 18, 56, 28, 14, 14)
+    p.setBrush(QColor("#30D158"))
+    p.drawEllipse(QPointF(18, 32), 5, 5)
+    p.setBrush(QColor("#0A84FF"))
+    p.drawEllipse(QPointF(34, 32), 4, 4)
+    p.setBrush(QColor("#10A37F"))
+    p.drawEllipse(QPointF(46, 32), 4, 4)
+    p.end()
+    return QIcon(pm)
+
+
+class DynamicIslandApp:
+    """Coordinates the Dynamic Island widget, system tray, and lazy Settings Studio."""
+
+    def __init__(self) -> None:
+        self.config = load_config()
+        self._settings_dlg: SettingsDialog | None = None
+
+        self.island = DynamicIslandWidget(self.config, on_config_changed=self.apply_and_save)
+        self.island.open_settings_requested.connect(self.open_settings)
+        self.island.add_tab_requested.connect(self.open_add_tab)
+        self.island.edit_tab_requested.connect(self.open_edit_tab)
+        self.island.remove_tab_requested.connect(self.remove_tab)
+        self.island.quit_requested.connect(self.quit)
+
+        self._setup_tray()
+        self.island.show()
+
+    def _setup_tray(self) -> None:
+        self.tray = QSystemTrayIcon(_create_tray_icon(), self.island)
+        self.tray.setToolTip("Dynamic Island")
+
+        menu = QMenu()
+        self._toggle_vis_act = QAction("Hide Island", menu)
+        self._toggle_vis_act.triggered.connect(self._toggle_visibility)
+
+        expand_act = QAction("Toggle Expand", menu)
+        expand_act.triggered.connect(self.island.toggle_expand)
+
+        customize_act = QAction("Customize Island...", menu)
+        customize_act.triggered.connect(self.open_settings)
+
+        reload_act = QAction("Reload config.json", menu)
+        reload_act.triggered.connect(self.reload_from_disk)
+
+        quit_act = QAction("Exit", menu)
+        quit_act.triggered.connect(self.quit)
+
+        menu.addAction(self._toggle_vis_act)
+        menu.addAction(expand_act)
+        menu.addSeparator()
+        menu.addAction(customize_act)
+        menu.addAction(reload_act)
+        menu.addSeparator()
+        menu.addAction(quit_act)
+
+        menu.aboutToShow.connect(
+            lambda: self._toggle_vis_act.setText(
+                "Show Island" if self.island._manually_hidden else "Hide Island"
+            )
+        )
+        self.tray.setContextMenu(menu)
+        self.tray.activated.connect(self._on_tray_activated)
+        self.tray.show()
+
+    def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
+        if reason in (
+            QSystemTrayIcon.ActivationReason.Trigger,
+            QSystemTrayIcon.ActivationReason.DoubleClick,
+        ):
+            if self.island._manually_hidden:
+                self._toggle_visibility()
+            else:
+                self.island.toggle_expand()
+
+    def _toggle_visibility(self) -> None:
+        hidden = not self.island._manually_hidden
+        self.island.set_manually_hidden(hidden)
+        self._toggle_vis_act.setText("Show Island" if hidden else "Hide Island")
+
+    def apply_and_save(self, new_config: dict) -> None:
+        self.config = new_config
+        save_config(self.config, CONFIG_PATH)
+        self.island.apply_config(self.config)
+
+    def reload_from_disk(self) -> None:
+        self.config = load_config(CONFIG_PATH)
+        self.island.apply_config(self.config)
+
+    def open_settings(self) -> None:
+        if self._settings_dlg is not None:
+            self._settings_dlg.raise_()
+            self._settings_dlg.activateWindow()
+            return
+        dlg = SettingsDialog(
+            self.config,
+            on_apply=self.apply_and_save,
+            script_path=Path(__file__).resolve(),
+        )
+        dlg.destroyed.connect(lambda: setattr(self, "_settings_dlg", None))
+        self._settings_dlg = dlg
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+
+    def open_add_tab(self) -> None:
+        dlg = TabEditorDialog()
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self.config.setdefault("tabs", []).append(dlg.result_tab())
+            self.apply_and_save(self.config)
+
+    def open_edit_tab(self, idx: int) -> None:
+        tabs = self.config.get("tabs", [])
+        if not (0 <= idx < len(tabs)):
+            return
+        dlg = TabEditorDialog(tab=tabs[idx])
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            tabs[idx] = dlg.result_tab()
+            self.apply_and_save(self.config)
+
+    def remove_tab(self, idx: int) -> None:
+        tabs = self.config.get("tabs", [])
+        if 0 <= idx < len(tabs):
+            tabs.pop(idx)
+            self.apply_and_save(self.config)
+
+    def quit(self) -> None:
+        self.tray.hide()
+        QApplication.quit()
+
+
+def main() -> int:
+    # Single-instance mutex on Windows so launching twice doesn't stack overlays
+    mutex_handle = None
+    if sys.platform == "win32":
+        mutex_handle = ctypes.windll.kernel32.CreateMutexW(None, False, MUTEX_NAME)
+        if ctypes.windll.kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+            return 0
+
+    app = QApplication(sys.argv)
+    app.setQuitOnLastWindowClosed(False)
+    app.setApplicationName("Dynamic Island")
+
+    controller = DynamicIslandApp()
+    code = app.exec()
+    del controller
+    if mutex_handle:
+        ctypes.windll.kernel32.CloseHandle(mutex_handle)
+    return code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
