@@ -95,7 +95,6 @@ class DynamicIslandWidget(QWidget):
         # macOS Dock magnification & Liquid Glass specular cursor tracking
         self._dock_mouse_x: float | None = None
         self._dock_scales: list[float] = []
-        self._dock_vels: list[float] = []
         self._glass_cursor: QPointF | None = None
 
         self._icon_loader = IconLoader()
@@ -357,7 +356,6 @@ class DynamicIslandWidget(QWidget):
     def _ensure_dock_scales(self, count: int) -> None:
         if len(self._dock_scales) != count:
             self._dock_scales = [1.0] * count
-            self._dock_vels = [0.0] * count
 
     def _tick_dock_magnification(self) -> None:
         tabs = self.config.get("tabs", [])
@@ -367,10 +365,8 @@ class DynamicIslandWidget(QWidget):
             self._dock_timer.stop()
             return
 
-        sigma = max(46.0, self._tab_base_width * 1.1)
-        max_boost = 0.40
-        stiffness = 0.35
-        damping = 0.63
+        sigma = max(48.0, self._tab_base_width * 1.15)
+        max_boost = 0.42
         changed = False
         for i in range(count):
             if self._dock_mouse_x is not None and i < len(self._tab_base_centers):
@@ -381,18 +377,12 @@ class DynamicIslandWidget(QWidget):
                 target = 1.0
 
             cur = self._dock_scales[i]
-            vel = self._dock_vels[i]
-            force = (target - cur) * stiffness
-            vel = (vel + force) * damping
-            nxt = max(0.95, cur + vel)
-
-            if abs(target - nxt) > 0.002 or abs(vel) > 0.002:
-                self._dock_scales[i] = nxt
-                self._dock_vels[i] = vel
+            diff = target - cur
+            if abs(diff) > 0.003:
+                self._dock_scales[i] = cur + diff * 0.28
                 changed = True
             else:
                 self._dock_scales[i] = target
-                self._dock_vels[i] = 0.0
 
         self.update()
         if not changed:
@@ -964,11 +954,11 @@ class DynamicIslandWidget(QWidget):
         else:
             cur_x = pill.left() + pad_x - self._scroll_offset
 
-        row_clip = QRectF(pill.left() + 6.0, row_top - 14.0, pill.width() - 12.0, row_h + 20.0)
+        row_clip = QRectF(pill.left() + 6.0, row_top - 12.0, pill.width() - 12.0, row_h + 18.0)
         painter.save()
         painter.setClipRect(row_clip)
 
-        base_badge = min(24.0, row_h * 0.36)
+        base_badge = min(30.0, row_h * 0.46)
         for idx, tab in enumerate(tabs):
             tw = tile_widths[idx]
             scale = self._dock_scales[idx]
@@ -984,7 +974,7 @@ class DynamicIslandWidget(QWidget):
             tab_hex = tab.get("color", "#0A84FF")
             tile_base_alpha = int(app_cfg.get("tile_bg_opacity", 22))
             tile_hov_alpha = int(app_cfg.get("tile_hover_opacity", 44))
-            mag_t = max(0.0, min(1.12, (scale - 1.0) / 0.40))
+            mag_t = max(0.0, min(1.0, (scale - 1.0) / 0.42))
 
             if is_flash:
                 tile_bg = _qcolor(tab_hex, int(105 * alpha))
@@ -997,47 +987,32 @@ class DynamicIslandWidget(QWidget):
                 tile_bg = _qcolor(app_cfg.get("tile_bg_color", "#FFFFFF"), int(tile_base_alpha * alpha))
                 tile_border = _qcolor("#FFFFFF", int(30 * alpha))
 
-            # Card + icon unified spring hook (magnetic nudge + upward pop)
-            nudge_x = 0.0
-            if self._dock_mouse_x is not None and mag_t > 0.05:
-                delta_x = self._dock_mouse_x - rect.center().x()
-                nudge_x = max(-4.0, min(4.0, delta_x * 0.09)) * mag_t
-
-            lift_top = mag_t * 7.5
-            lift_bot = -mag_t * 2.5
-            expand_x = mag_t * 2.2
-            draw_rect = rect.adjusted(-expand_x + nudge_x, -lift_top, expand_x + nudge_x, lift_bot)
+            lift_card = mag_t * 3.5
+            draw_rect = rect.adjusted(0, -lift_card, 0, 0)
             if app_cfg.get("liquid_glass", True) and not is_flash:
                 card_grad = QLinearGradient(draw_rect.topLeft(), draw_rect.bottomLeft())
-                top_a = int((52 + 52 * mag_t) * alpha)
-                bot_a = int((18 + 28 * mag_t) * alpha)
+                top_a = int((52 + 48 * mag_t) * alpha)
+                bot_a = int((18 + 26 * mag_t) * alpha)
                 card_grad.setColorAt(0.0, QColor(255, 255, 255, top_a))
                 card_grad.setColorAt(0.55, QColor(255, 255, 255, int((top_a + bot_a) * 0.42)))
                 card_grad.setColorAt(1.0, QColor(235, 244, 255, bot_a))
                 painter.setBrush(card_grad)
                 rim_grad = QLinearGradient(draw_rect.topLeft(), draw_rect.bottomRight())
-                rim_grad.setColorAt(0.0, QColor(255, 255, 255, int((135 + 95 * mag_t) * alpha)))
+                rim_grad.setColorAt(0.0, QColor(255, 255, 255, int((135 + 85 * mag_t) * alpha)))
                 rim_grad.setColorAt(0.5, QColor(255, 255, 255, int(45 * alpha)))
-                rim_grad.setColorAt(1.0, QColor(225, 240, 255, int((95 + 75 * mag_t) * alpha)))
-                painter.setPen(QPen(rim_grad, 0.95 + 0.4 * mag_t))
+                rim_grad.setColorAt(1.0, QColor(225, 240, 255, int((95 + 70 * mag_t) * alpha)))
+                painter.setPen(QPen(rim_grad, 0.95 + 0.35 * mag_t))
             else:
                 painter.setBrush(tile_bg)
                 painter.setPen(QPen(tile_border, 0.75 + 0.35 * mag_t))
-            painter.drawRoundedRect(draw_rect, 14.0 + 1.5 * mag_t, 14.0 + 1.5 * mag_t)
+            painter.drawRoundedRect(draw_rect, 14.0, 14.0)
 
-            # Smaller crisp icon riding inside the hooked card + subtle ambient glow
+            # macOS Dock icon magnification & upward lift
             badge_size = base_badge * scale
             badge_x = draw_rect.center().x() - badge_size / 2.0
-            base_badge_y = draw_rect.top() + max(8.0, (draw_rect.height() - badge_size - 20.0) * 0.44)
-            badge_rect = QRectF(badge_x, base_badge_y, badge_size, badge_size)
-
-            if mag_t > 0.12:
-                halo = QRadialGradient(badge_rect.center(), badge_size * 0.85)
-                halo.setColorAt(0.0, _qcolor(tab_hex, int(72 * mag_t * alpha)))
-                halo.setColorAt(1.0, _qcolor(tab_hex, 0))
-                painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(halo)
-                painter.drawEllipse(badge_rect.center(), badge_size * 0.85, badge_size * 0.85)
+            base_badge_y = rect.top() + max(6.0, (row_h - base_badge - 20.0) * 0.44)
+            badge_y = base_badge_y - (badge_size - base_badge) * 0.5 - mag_t * 7.5
+            badge_rect = QRectF(badge_x, badge_y, badge_size, badge_size)
 
             pm, needs_light_bg = self._icon_loader.get_icon(
                 tab.get("action_type", "url"), tab.get("target", "")
@@ -1083,7 +1058,7 @@ class DynamicIslandWidget(QWidget):
             )
             label_rect = QRectF(
                 draw_rect.left() + 3.0,
-                draw_rect.bottom() - 18.0,
+                rect.bottom() - 18.0,
                 draw_rect.width() - 6.0,
                 16.0,
             )
