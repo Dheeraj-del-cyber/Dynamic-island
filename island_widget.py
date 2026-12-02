@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from ctypes import wintypes
 from datetime import datetime
 import math
+import sys
+import time
 from typing import Any, Callable
 
 from PyQt6.QtCore import (
@@ -18,8 +21,10 @@ from PyQt6.QtCore import (
 from PyQt6.QtGui import (
     QColor,
     QCursor,
+    QFocusEvent,
     QFont,
     QFontMetrics,
+    QKeyEvent,
     QLinearGradient,
     QMouseEvent,
     QPainter,
@@ -35,12 +40,19 @@ from icon_loader import IconLoader
 from win_utils import (
     apply_overlay_exstyle,
     get_battery_status,
+    get_foreground_hwnd,
     is_foreground_fullscreen,
     launch_target,
+    register_global_hotkey,
+    restore_foreground_hwnd,
+    set_no_activate,
+    unregister_global_hotkey,
     update_dwm_blur_region,
 )
 
 SHADOW_PAD = 26  # Extra transparent margin to allow spring overshoot & soft glow
+HOTKEY_ID = 0xD101
+WM_HOTKEY = 0x0312
 
 
 def _qcolor(hex_str: str, alpha: int = 255) -> QColor:
@@ -97,6 +109,13 @@ class DynamicIslandWidget(QWidget):
         self._dock_scales: list[float] = []
         self._glass_cursor: QPointF | None = None
 
+        # Keyboard-launch mode (triggered via global hotkey, e.g. Ctrl+Space)
+        self._keyboard_mode: bool = False
+        self._kb_selected_idx: int = -1
+        self._kb_opened_at: float = 0.0
+        self._prev_fg_hwnd: int = 0
+        self.active_hotkey: str | None = None
+
         self._icon_loader = IconLoader()
         self._icon_loader.icon_ready.connect(lambda _: self.update())
 
@@ -112,16 +131,13 @@ class DynamicIslandWidget(QWidget):
         self._refresh_clock_and_battery()
 
     def _setup_window_flags(self) -> None:
-        flags = (
-            Qt.WindowType.FramelessWindowHint
-            | Qt.WindowType.Tool
-            | Qt.WindowType.WindowDoesNotAcceptFocus
-        )
+        flags = Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool
         if self.config["behavior"].get("always_on_top", True):
             flags |= Qt.WindowType.WindowStaysOnTopHint
         self.setWindowFlags(flags)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setMouseTracking(True)
 
     def _setup_animations_and_timers(self) -> None:
@@ -154,9 +170,21 @@ class DynamicIslandWidget(QWidget):
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
-        apply_overlay_exstyle(int(self.winId()))
+        hwnd = int(self.winId())
+        apply_overlay_exstyle(hwnd)
+        self._sync_hotkey()
         self._last_blur_key = None
         self.update()
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        unregister_global_hotkey(int(self.winId()), HOTKEY_ID)
+        super().closeEvent(event)
+
+    def _sync_hotkey(self) -> None:
+        if not self.winId():
+            return
+        preferred = self.config["behavior"].get("hotkey", "Ctrl+Space")
+        self.active_hotkey = register_global_hotkey(int(self.winId()), HOTKEY_ID, preferred)
 
     def apply_config(self, config: dict[str, Any]) -> None:
         """Apply updated configuration live without restarting."""
@@ -173,6 +201,8 @@ class DynamicIslandWidget(QWidget):
 
         self._reposition_window()
         self._refresh_clock_and_battery()
+        if self.isVisible():
+            self._sync_hotkey()
 
         if beh.get("hide_in_fullscreen", True):
             if not self._fullscreen_timer.isActive():
@@ -199,13 +229,13 @@ class DynamicIslandWidget(QWidget):
         max_w = max(int(app_cfg["collapsed_width"]), int(app_cfg["expanded_width"]))
         max_h = max(int(app_cfg["collapsed_height"]), int(app_cfg["expanded_height"]))
 
-        # Account for up to ~8% spring overshoot
+        # Account for up to ~8% spring overshoot + expanded drop offset
         win_w = int(max_w * 1.08) + SHADOW_PAD * 2
-        win_h = int(max_h * 1.08) + SHADOW_PAD * 2
+        win_h = int(max_h * 1.08) + SHADOW_PAD * 2 + 12
 
         screen_geo = self._target_screen_geometry()
         offset_x = int(app_cfg.get("horizontal_offset", 0))
-        top_margin = int(app_cfg.get("top_margin", 8))
+        top_margin = int(app_cfg.get("top_margin", 2))
 
         x = screen_geo.x() + (screen_geo.width() - win_w) // 2 + offset_x
         y = screen_geo.y() + top_margin - SHADOW_PAD
@@ -219,11 +249,12 @@ class DynamicIslandWidget(QWidget):
         ew = float(app_cfg["expanded_width"])
         eh = float(app_cfg["expanded_height"])
 
-        # Clamp width/height safely to positive bounds
-        w = max(80.0, _lerp(cw, ew, p))
-        h = max(24.0, _lerp(ch, eh, p))
+        # Clamp width/height safely; allow slim top-edge handle line when collapsed
+        w = max(50.0, _lerp(cw, ew, p))
+        h = max(4.0, _lerp(ch, eh, p))
         x = (self.width() - w) / 2.0
-        y = float(SHADOW_PAD)
+        expand_drop = 8.0 if ch <= 16.0 else 0.0
+        y = float(SHADOW_PAD) + _lerp(0.0, expand_drop, max(0.0, p))
         return QRectF(x, y, w, h)
 
     def _refresh_clock_and_battery(self) -> None:
@@ -290,6 +321,9 @@ class DynamicIslandWidget(QWidget):
         if self._is_pinned and not force:
             return
         self._hover_timer.stop()
+        was_kb = self._keyboard_mode
+        prev_fg = self._prev_fg_hwnd
+        self._exit_keyboard_mode()
         if not self._is_expanded and self._anim.state() != QVariantAnimation.State.Running:
             return
         self._is_expanded = False
@@ -297,12 +331,108 @@ class DynamicIslandWidget(QWidget):
         self._hovered_action = ""
         self._dock_mouse_x = None
         self._start_animation(0.0, expanding=False)
+        if was_kb and prev_fg:
+            restore_foreground_hwnd(prev_fg)
 
     def toggle_expand(self) -> None:
         if self._is_expanded:
             self.collapse(force=True)
         else:
             self.expand()
+
+    def _exit_keyboard_mode(self) -> None:
+        if not self._keyboard_mode:
+            return
+        self._keyboard_mode = False
+        self._kb_selected_idx = -1
+        self._prev_fg_hwnd = 0
+        if self.winId():
+            set_no_activate(int(self.winId()), True)
+
+    def toggle_keyboard_mode(self) -> None:
+        """Open/close via global hotkey with 1-9 instant launch & arrow navigation."""
+        if self._is_expanded and self._keyboard_mode:
+            self.collapse(force=True)
+            return
+
+        if self._manually_hidden:
+            self.set_manually_hidden(False)
+        self._hidden_by_fullscreen = False
+        if not self.isVisible():
+            self.show()
+
+        self._prev_fg_hwnd = get_foreground_hwnd()
+        self._keyboard_mode = True
+        self._kb_opened_at = time.monotonic()
+        self._kb_selected_idx = 0 if self.config.get("tabs") else -1
+        self.expand()
+
+        hwnd = int(self.winId())
+        set_no_activate(hwnd, False)
+        self.raise_()
+        self.activateWindow()
+        self.setFocus(Qt.FocusReason.ShortcutFocusReason)
+        if self._kb_selected_idx >= 0 and self._kb_selected_idx < len(self._tab_base_centers):
+            self._dock_mouse_x = self._tab_base_centers[self._kb_selected_idx]
+            if not self._dock_timer.isActive():
+                self._dock_timer.start()
+        self.update()
+
+    def _launch_tab_by_index(self, idx: int) -> None:
+        tabs = self.config.get("tabs", [])
+        if not (0 <= idx < len(tabs)):
+            return
+        tab = tabs[idx]
+        self._flash_tab_idx = idx
+        self._flash_timer.start(160)
+        self.update()
+        launch_target(tab.get("action_type", "url"), tab.get("target", ""))
+        self._exit_keyboard_mode()
+        if not self._is_pinned:
+            self._collapse_timer.start(180)
+
+    def nativeEvent(self, eventType, message):  # noqa: N802, N803
+        if sys.platform == "win32" and eventType == b"windows_generic_MSG":
+            msg = wintypes.MSG.from_address(int(message))
+            if msg.message == WM_HOTKEY and msg.wParam == HOTKEY_ID:
+                self.toggle_keyboard_mode()
+                return True, 0
+        return False, 0
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
+        key = event.key()
+        tabs = self.config.get("tabs", [])
+        if Qt.Key.Key_1 <= key <= Qt.Key.Key_9:
+            idx = key - Qt.Key.Key_1
+            if idx < len(tabs):
+                self._launch_tab_by_index(idx)
+                return
+        elif key == Qt.Key.Key_Escape:
+            self.collapse(force=True)
+            return
+        elif key in (Qt.Key.Key_Left, Qt.Key.Key_Right) and tabs:
+            step = -1 if key == Qt.Key.Key_Left else 1
+            if self._kb_selected_idx < 0:
+                self._kb_selected_idx = 0
+            else:
+                self._kb_selected_idx = (self._kb_selected_idx + step) % len(tabs)
+            if self._kb_selected_idx < len(self._tab_base_centers):
+                self._dock_mouse_x = self._tab_base_centers[self._kb_selected_idx]
+                if not self._dock_timer.isActive():
+                    self._dock_timer.start()
+            self.update()
+            return
+        elif key in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and 0 <= self._kb_selected_idx < len(tabs):
+            self._launch_tab_by_index(self._kb_selected_idx)
+            return
+        super().keyPressEvent(event)
+
+    def focusOutEvent(self, event: QFocusEvent) -> None:  # noqa: N802
+        super().focusOutEvent(event)
+        if self._keyboard_mode and (time.monotonic() - self._kb_opened_at) > 0.25:
+            self._exit_keyboard_mode()
+            if not self._is_pinned:
+                self._collapse_timer.start(80)
 
     def _start_animation(self, target: float, expanding: bool) -> None:
         beh = self.config["behavior"]
@@ -686,18 +816,19 @@ class DynamicIslandWidget(QWidget):
                 glow.setColorAt(1.0, QColor(255, 255, 255, 0))
                 painter.fillPath(pill_path, glow)
 
-            # Inner caustic refraction rim
-            inner_rect = pill.adjusted(1.2, 1.2, -1.2, -1.2)
-            inner_path = QPainterPath()
-            inner_path.addRoundedRect(inner_rect, max(4.0, radius - 1.2), max(4.0, radius - 1.2))
-            inner_rim = QLinearGradient(inner_rect.topLeft(), inner_rect.bottomLeft())
-            inner_rim.setColorAt(0.0, QColor(255, 255, 255, 115))
-            inner_rim.setColorAt(0.35, QColor(255, 255, 255, 26))
-            inner_rim.setColorAt(0.78, QColor(255, 255, 255, 14))
-            inner_rim.setColorAt(1.0, QColor(225, 240, 255, 64))
-            painter.setPen(QPen(inner_rim, 0.95))
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawPath(inner_path)
+            # Inner caustic refraction rim (skip when collapsed into ultra-slim line)
+            if pill.height() >= 14.0:
+                inner_rect = pill.adjusted(1.2, 1.2, -1.2, -1.2)
+                inner_path = QPainterPath()
+                inner_path.addRoundedRect(inner_rect, max(4.0, radius - 1.2), max(4.0, radius - 1.2))
+                inner_rim = QLinearGradient(inner_rect.topLeft(), inner_rect.bottomLeft())
+                inner_rim.setColorAt(0.0, QColor(255, 255, 255, 115))
+                inner_rim.setColorAt(0.35, QColor(255, 255, 255, 26))
+                inner_rim.setColorAt(0.78, QColor(255, 255, 255, 14))
+                inner_rim.setColorAt(1.0, QColor(225, 240, 255, 64))
+                painter.setPen(QPen(inner_rim, 0.95))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawPath(inner_path)
 
             # Outer luminous .glassEffect specular edge
             border_w = float(app_cfg.get("border_width", 1.35))
@@ -760,6 +891,8 @@ class DynamicIslandWidget(QWidget):
         return QColor("#30D158")
 
     def _paint_collapsed(self, painter: QPainter, pill: QRectF, alpha: float) -> None:
+        if pill.height() < 18.0:
+            return
         app_cfg = self.config["appearance"]
         font_family = app_cfg.get("font_family", "Segoe UI")
         font_size = int(app_cfg.get("collapsed_font_size", 11))
@@ -969,7 +1102,9 @@ class DynamicIslandWidget(QWidget):
             if rect.right() < row_clip.left() or rect.left() > row_clip.right():
                 continue
 
-            is_hov = idx == self._hovered_tab_idx
+            is_hov = (idx == self._hovered_tab_idx) or (
+                self._keyboard_mode and idx == self._kb_selected_idx
+            )
             is_flash = idx == self._flash_tab_idx
             tab_hex = tab.get("color", "#0A84FF")
             tile_base_alpha = int(app_cfg.get("tile_bg_opacity", 22))
@@ -1070,5 +1205,15 @@ class DynamicIslandWidget(QWidget):
                 text_col if (is_hov or mag_t > 0.5) else muted_col,
                 shadow_alpha=85,
             )
+
+            # Keycap shortcut badge (1..9) shown only in keyboard hotkey mode
+            if self._keyboard_mode and idx < 9:
+                key_rect = QRectF(draw_rect.left() + 5.0, draw_rect.top() + 5.0, 15.0, 15.0)
+                painter.setPen(QPen(QColor(255, 255, 255, int(130 * alpha)), 0.8))
+                painter.setBrush(QColor(255, 255, 255, int((75 if is_hov else 38) * alpha)))
+                painter.drawRoundedRect(key_rect, 4.5, 4.5)
+                painter.setFont(QFont(font_family, 7, QFont.Weight.Bold))
+                painter.setPen(QColor(255, 255, 255, int(235 * alpha)))
+                painter.drawText(key_rect, Qt.AlignmentFlag.AlignCenter, str(idx + 1))
 
         painter.restore()

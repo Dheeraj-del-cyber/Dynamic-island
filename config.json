@@ -15,13 +15,13 @@
     "tile_hover_color": "#FFFFFF",
     "tile_hover_opacity": 68,
     "font_family": "Segoe UI",
-    "collapsed_width": 196,
-    "collapsed_height": 34,
+    "collapsed_width": 130,
+    "collapsed_height": 6,
     "expanded_width": 512,
     "expanded_height": 146,
-    "corner_radius_collapsed": 17,
+    "corner_radius_collapsed": 3,
     "corner_radius_expanded": 30,
-    "top_margin": 8,
+    "top_margin": 2,
     "horizontal_offset": 0,
     "show_mini_dots_collapsed": true,
     "collapsed_font_size": 11
@@ -41,7 +41,8 @@
     "animation_style": "spring",
     "always_on_top": true,
     "hide_in_fullscreen": true,
-    "launch_at_startup": false,
+    "launch_at_startup": true,
+    "hotkey": "Ctrl+Space",
     "screen_index": 0
   },
   "tabs": [

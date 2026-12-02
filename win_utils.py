@@ -107,6 +107,66 @@ def apply_overlay_exstyle(hwnd: int) -> None:
     user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)
 
 
+def set_no_activate(hwnd: int, no_activate: bool) -> None:
+    """Toggle WS_EX_NOACTIVATE so keyboard-triggered opens can accept 1-9 / Esc keys."""
+    if sys.platform != "win32" or not hwnd:
+        return
+    user32 = ctypes.windll.user32
+    style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+    if no_activate:
+        new_style = style | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+    else:
+        new_style = (style | WS_EX_TOOLWINDOW) & ~WS_EX_NOACTIVATE
+    user32.SetWindowLongW(hwnd, GWL_EXSTYLE, new_style)
+
+
+def get_foreground_hwnd() -> int:
+    if sys.platform != "win32":
+        return 0
+    return int(ctypes.windll.user32.GetForegroundWindow())
+
+
+def restore_foreground_hwnd(hwnd: int) -> None:
+    if sys.platform != "win32" or not hwnd:
+        return
+    user32 = ctypes.windll.user32
+    if user32.IsWindow(hwnd):
+        user32.SetForegroundWindow(hwnd)
+
+
+HOTKEY_PRESETS: dict[str, tuple[int, int]] = {
+    "Ctrl+Space": (0x0002 | 0x4000, 0x20),       # MOD_CONTROL | MOD_NOREPEAT, VK_SPACE
+    "Alt+Shift+Space": (0x0001 | 0x0004 | 0x4000, 0x20),
+    "Ctrl+Shift+Space": (0x0002 | 0x0004 | 0x4000, 0x20),
+    "Ctrl+Alt+Space": (0x0001 | 0x0002 | 0x4000, 0x20),
+    "Alt+Space": (0x0001 | 0x4000, 0x20),
+}
+
+
+def register_global_hotkey(hwnd: int, hotkey_id: int, preferred: str) -> str | None:
+    """Register a system-wide hotkey, falling back cleanly if already claimed."""
+    if sys.platform != "win32" or not hwnd or preferred == "Disabled":
+        return None
+    user32 = ctypes.windll.user32
+    user32.UnregisterHotKey(hwnd, hotkey_id)
+
+    order = [preferred] + [k for k in ("Ctrl+Space", "Alt+Shift+Space", "Ctrl+Shift+Space") if k != preferred]
+    for name in order:
+        spec = HOTKEY_PRESETS.get(name)
+        if not spec:
+            continue
+        mod, vk = spec
+        if user32.RegisterHotKey(hwnd, hotkey_id, mod, vk):
+            return name
+    return None
+
+
+def unregister_global_hotkey(hwnd: int, hotkey_id: int) -> None:
+    if sys.platform != "win32" or not hwnd:
+        return
+    ctypes.windll.user32.UnregisterHotKey(hwnd, hotkey_id)
+
+
 def is_foreground_fullscreen(own_hwnd: int = 0) -> bool:
     """Check if the active foreground window covers the entire monitor (games/videos)."""
     if sys.platform != "win32":

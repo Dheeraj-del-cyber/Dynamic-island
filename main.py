@@ -13,6 +13,7 @@ from PyQt6.QtWidgets import QApplication, QDialog, QMenu, QSystemTrayIcon
 from config import CONFIG_PATH, load_config, save_config
 from island_widget import DynamicIslandWidget
 from settings_dialog import SettingsDialog, TabEditorDialog
+from win_utils import is_startup_enabled, set_startup_enabled
 
 MUTEX_NAME = "Local\\DheerajDynamicIslandSingletonMutex"
 
@@ -51,6 +52,9 @@ class DynamicIslandApp:
         self.island.quit_requested.connect(self.quit)
 
         self._setup_tray()
+        want_startup = bool(self.config["behavior"].get("launch_at_startup", True))
+        if want_startup != is_startup_enabled():
+            set_startup_enabled(want_startup, Path(__file__).resolve())
         self.island.show()
 
     def _setup_tray(self) -> None:

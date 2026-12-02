@@ -469,11 +469,11 @@ class SettingsDialog(QDialog):
         dim_form = QFormLayout(dim_box)
         sliders = [
             ("bg_opacity", "Opacity", 15, 255),
-            ("collapsed_width", "Collapsed Width (px)", 120, 320),
-            ("collapsed_height", "Collapsed Height (px)", 26, 56),
+            ("collapsed_width", "Collapsed Width (px)", 60, 320),
+            ("collapsed_height", "Collapsed Height (px)", 4, 56),
             ("expanded_width", "Expanded Width (px)", 320, 760),
             ("expanded_height", "Expanded Height (px)", 110, 240),
-            ("corner_radius_collapsed", "Collapsed Corner Radius", 8, 28),
+            ("corner_radius_collapsed", "Collapsed Corner Radius", 2, 28),
             ("corner_radius_expanded", "Expanded Corner Radius", 12, 40),
             ("top_margin", "Top Screen Margin (px)", 0, 40),
             ("horizontal_offset", "Horizontal Offset (px)", -400, 400),
@@ -563,6 +563,18 @@ class SettingsDialog(QDialog):
         hover_chk.setChecked(bool(self.config["behavior"].get("expand_on_hover", True)))
         hover_chk.toggled.connect(lambda v: self._set_cfg("behavior", "expand_on_hover", v))
         anim_form.addRow(hover_chk)
+
+        hotkey_combo = QComboBox()
+        for hk in ("Ctrl+Space", "Alt+Shift+Space", "Ctrl+Shift+Space", "Ctrl+Alt+Space", "Alt+Space", "Disabled"):
+            hotkey_combo.addItem(hk, hk)
+        cur_hk = self.config["behavior"].get("hotkey", "Ctrl+Space")
+        hk_idx = hotkey_combo.findData(cur_hk)
+        if hk_idx >= 0:
+            hotkey_combo.setCurrentIndex(hk_idx)
+        hotkey_combo.currentIndexChanged.connect(
+            lambda: self._set_cfg("behavior", "hotkey", hotkey_combo.currentData())
+        )
+        anim_form.addRow("Global Hotkey (1-9 launch):", hotkey_combo)
         layout.addWidget(anim_box)
 
         # Clock & Battery Saving
