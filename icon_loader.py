@@ -11,7 +11,7 @@ import urllib.parse
 import urllib.request
 
 from PyQt6.QtCore import QFileInfo, QObject, Qt, pyqtSignal
-from PyQt6.QtGui import QPixmap
+from PyQt6.QtGui import QImage, QPixmap
 from PyQt6.QtWidgets import QFileIconProvider
 
 from win_utils import find_chrome_executable
@@ -154,16 +154,11 @@ class IconLoader(QObject):
                 except Exception:
                     continue
 
-            pm = QPixmap()
-            if data and pm.loadFromData(data) and pm.width() >= 16:
-                pm.save(str(disk_path), "PNG")
-                light_bg = _is_dark_monochrome(pm)
-            else:
-                pm = QPixmap()
-                light_bg = False
-
+            img = QImage()
+            saved = bool(data and img.loadFromData(data) and img.width() >= 16 and img.save(str(disk_path), "PNG"))
             with self._lock:
-                self._cache[key] = (pm, light_bg)
+                if not saved:
+                    self._cache[key] = (QPixmap(), False)
                 self._pending.discard(key)
             self.icon_ready.emit(key)
 

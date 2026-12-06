@@ -83,12 +83,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "target": r"C:\Users\Dheeraj\AppData\Local\Programs\Antigravity IDE\Antigravity IDE.exe",
         },
         {
-            "id": "youtube",
-            "label": "YouTube",
-            "icon": "▶",
-            "color": "#FF2D55",
+            "id": "google",
+            "label": "Google",
+            "icon": "G",
+            "color": "#4285F4",
             "action_type": "chrome_url",
-            "target": "https://www.youtube.com",
+            "target": "https://www.google.com",
         },
         {
             "id": "github",
