@@ -83,10 +83,22 @@ class IconLoader(QObject):
     def __init__(self) -> None:
         super().__init__()
         ICONS_DIR.mkdir(parents=True, exist_ok=True)
-        self._provider = QFileIconProvider()
+        self._provider: QFileIconProvider | None = None
         self._cache: dict[str, tuple[QPixmap, bool]] = {}
         self._pending: set[str] = set()
         self._lock = threading.Lock()
+
+    @staticmethod
+    def _cap_pixmap(pm: QPixmap, max_px: int = 48) -> QPixmap:
+        """Downscale oversized 256px shell icons to 48x48 to save ~96% icon RAM."""
+        if pm.width() > max_px or pm.height() > max_px:
+            return pm.scaled(
+                max_px,
+                max_px,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+        return pm
 
     def get_icon(self, action_type: str, target: str) -> tuple[QPixmap | None, bool]:
         """Return (pixmap, needs_light_backing) if ready, or (None, False) while fetching."""
@@ -102,8 +114,11 @@ class IconLoader(QObject):
         if action_type == "app":
             exe_path = _resolve_app_executable(target)
             if exe_path:
-                pm = self._provider.icon(QFileInfo(exe_path)).pixmap(64, 64)
+                if self._provider is None:
+                    self._provider = QFileIconProvider()
+                pm = self._provider.icon(QFileInfo(exe_path)).pixmap(48, 48)
                 if not pm.isNull():
+                    pm = self._cap_pixmap(pm)
                     light_bg = _is_dark_monochrome(pm)
                     with self._lock:
                         self._cache[key] = (pm, light_bg)
@@ -121,6 +136,7 @@ class IconLoader(QObject):
             if disk_path.exists():
                 pm = QPixmap(str(disk_path))
                 if not pm.isNull():
+                    pm = self._cap_pixmap(pm)
                     light_bg = _is_dark_monochrome(pm)
                     with self._lock:
                         self._cache[key] = (pm, light_bg)

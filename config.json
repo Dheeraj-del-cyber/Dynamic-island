@@ -2,11 +2,12 @@
   "appearance": {
     "frosted_glass": false,
     "liquid_glass": true,
-    "bg_color": "#161B28",
-    "bg_opacity": 152,
+    "prism_glass": true,
+    "bg_color": "#141824",
+    "bg_opacity": 148,
     "border_color": "#FFFFFF",
-    "border_opacity": 185,
-    "border_width": 1.35,
+    "border_opacity": 190,
+    "border_width": 1.4,
     "text_color": "#FFFFFF",
     "muted_text_color": "#E2E6F2",
     "accent_color": "#0A84FF",
@@ -24,7 +25,8 @@
     "top_margin": 2,
     "horizontal_offset": 0,
     "show_mini_dots_collapsed": true,
-    "collapsed_font_size": 11
+    "collapsed_font_size": 11,
+    "show_brightness": true
   },
   "clock": {
     "use_24h": false,

@@ -49,9 +49,26 @@ PRESET_TABS: list[dict[str, str]] = [
 ]
 
 THEME_PRESETS: dict[str, dict[str, Any]] = {
+    "Prism Glass": {
+        "frosted_glass": False,
+        "liquid_glass": True,
+        "prism_glass": True,
+        "bg_color": "#141824",
+        "bg_opacity": 148,
+        "border_color": "#FFFFFF",
+        "border_opacity": 190,
+        "text_color": "#FFFFFF",
+        "muted_text_color": "#E2E6F2",
+        "accent_color": "#0A84FF",
+        "tile_bg_color": "#FFFFFF",
+        "tile_bg_opacity": 32,
+        "tile_hover_color": "#FFFFFF",
+        "tile_hover_opacity": 68,
+    },
     "Liquid Glass": {
         "frosted_glass": False,
         "liquid_glass": True,
+        "prism_glass": False,
         "bg_color": "#161B28",
         "bg_opacity": 152,
         "border_color": "#FFFFFF",
@@ -482,6 +499,13 @@ class SettingsDialog(QDialog):
         for key, label, lo, hi in sliders:
             self._add_slider_row(dim_form, "appearance", key, label, lo, hi)
 
+        self.prism_chk = QCheckBox("Enable Prism Glass crystal facets & edge dispersion")
+        self.prism_chk.setChecked(bool(self.config["appearance"].get("prism_glass", True)))
+        self.prism_chk.toggled.connect(
+            lambda v: self._set_cfg("appearance", "prism_glass", v)
+        )
+        dim_form.addRow(self.prism_chk)
+
         self.liquid_chk = QCheckBox("Enable iOS Liquid Glass specular highlights & refraction")
         self.liquid_chk.setChecked(bool(self.config["appearance"].get("liquid_glass", True)))
         self.liquid_chk.toggled.connect(
@@ -502,6 +526,13 @@ class SettingsDialog(QDialog):
             lambda v: self._set_cfg("appearance", "show_mini_dots_collapsed", v)
         )
         dim_form.addRow(self.mini_dots_chk)
+
+        self.brightness_chk = QCheckBox("Show Solar Brightness bar in expanded header")
+        self.brightness_chk.setChecked(bool(self.config["appearance"].get("show_brightness", True)))
+        self.brightness_chk.toggled.connect(
+            lambda v: self._set_cfg("appearance", "show_brightness", v)
+        )
+        dim_form.addRow(self.brightness_chk)
         layout.addWidget(dim_box)
         layout.addStretch()
 

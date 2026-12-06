@@ -6,14 +6,13 @@ import ctypes
 from pathlib import Path
 import sys
 
-from PyQt6.QtCore import QPointF, Qt
+from PyQt6.QtCore import QPointF, Qt, QTimer
 from PyQt6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap
 from PyQt6.QtWidgets import QApplication, QDialog, QMenu, QSystemTrayIcon
 
 from config import CONFIG_PATH, load_config, save_config
 from island_widget import DynamicIslandWidget
-from settings_dialog import SettingsDialog, TabEditorDialog
-from win_utils import is_startup_enabled, set_startup_enabled
+from win_utils import is_startup_enabled, set_startup_enabled, trim_working_set
 
 MUTEX_NAME = "Local\\DheerajDynamicIslandSingletonMutex"
 
@@ -42,7 +41,7 @@ class DynamicIslandApp:
 
     def __init__(self) -> None:
         self.config = load_config()
-        self._settings_dlg: SettingsDialog | None = None
+        self._settings_dlg: object | None = None
 
         self.island = DynamicIslandWidget(self.config, on_config_changed=self.apply_and_save)
         self.island.open_settings_requested.connect(self.open_settings)
@@ -56,6 +55,7 @@ class DynamicIslandApp:
         if want_startup != is_startup_enabled():
             set_startup_enabled(want_startup, Path(__file__).resolve())
         self.island.show()
+        QTimer.singleShot(1500, trim_working_set)
 
     def _setup_tray(self) -> None:
         self.tray = QSystemTrayIcon(_create_tray_icon(), self.island)
@@ -123,6 +123,8 @@ class DynamicIslandApp:
             self._settings_dlg.raise_()
             self._settings_dlg.activateWindow()
             return
+        from settings_dialog import SettingsDialog
+
         dlg = SettingsDialog(
             self.config,
             on_apply=self.apply_and_save,
@@ -135,6 +137,8 @@ class DynamicIslandApp:
         dlg.activateWindow()
 
     def open_add_tab(self) -> None:
+        from settings_dialog import TabEditorDialog
+
         dlg = TabEditorDialog()
         if dlg.exec() == QDialog.DialogCode.Accepted:
             self.config.setdefault("tabs", []).append(dlg.result_tab())
@@ -144,6 +148,8 @@ class DynamicIslandApp:
         tabs = self.config.get("tabs", [])
         if not (0 <= idx < len(tabs)):
             return
+        from settings_dialog import TabEditorDialog
+
         dlg = TabEditorDialog(tab=tabs[idx])
         if dlg.exec() == QDialog.DialogCode.Accepted:
             tabs[idx] = dlg.result_tab()
