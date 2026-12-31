@@ -49,6 +49,22 @@ PRESET_TABS: list[dict[str, str]] = [
 ]
 
 THEME_PRESETS: dict[str, dict[str, Any]] = {
+    "iPhone 18 Pro Max": {
+        "frosted_glass": False,
+        "liquid_glass": True,
+        "prism_glass": False,
+        "bg_color": "#050508",
+        "bg_opacity": 242,
+        "border_color": "#D4D8E2",
+        "border_opacity": 145,
+        "text_color": "#FFFFFF",
+        "muted_text_color": "#A1A6B3",
+        "accent_color": "#0A84FF",
+        "tile_bg_color": "#FFFFFF",
+        "tile_bg_opacity": 20,
+        "tile_hover_color": "#FFFFFF",
+        "tile_hover_opacity": 46,
+    },
     "Prism Glass": {
         "frosted_glass": False,
         "liquid_glass": True,
@@ -459,11 +475,15 @@ class SettingsDialog(QDialog):
 
         # Theme Presets
         theme_box = QGroupBox("Theme Presets")
-        theme_row = QHBoxLayout(theme_box)
-        for name, values in THEME_PRESETS.items():
+        theme_wrap = QVBoxLayout(theme_box)
+        theme_row1 = QHBoxLayout()
+        theme_row2 = QHBoxLayout()
+        for idx, (name, values) in enumerate(THEME_PRESETS.items()):
             b = QPushButton(name)
             b.clicked.connect(lambda _, v=values: self._apply_theme_preset(v))
-            theme_row.addWidget(b)
+            (theme_row1 if idx < 5 else theme_row2).addWidget(b)
+        theme_wrap.addLayout(theme_row1)
+        theme_wrap.addLayout(theme_row2)
         layout.addWidget(theme_box)
 
         # Colors
@@ -537,6 +557,20 @@ class SettingsDialog(QDialog):
             lambda v: self._set_cfg("appearance", "show_brightness", v)
         )
         dim_form.addRow(self.brightness_chk)
+
+        self.volume_chk = QCheckBox("Enable System Volume toggle on control capsule")
+        self.volume_chk.setChecked(bool(self.config["appearance"].get("show_volume", True)))
+        self.volume_chk.toggled.connect(
+            lambda v: self._set_cfg("appearance", "show_volume", v)
+        )
+        dim_form.addRow(self.volume_chk)
+
+        self.media_chk = QCheckBox("Show Live Media / Now Playing pill & visualizer")
+        self.media_chk.setChecked(bool(self.config["appearance"].get("show_media", True)))
+        self.media_chk.toggled.connect(
+            lambda v: self._set_cfg("appearance", "show_media", v)
+        )
+        dim_form.addRow(self.media_chk)
         layout.addWidget(dim_box)
         layout.addStretch()
 

@@ -51,6 +51,7 @@ class DynamicIslandApp:
         self.island.remove_tab_requested.connect(self.remove_tab)
         self.island.quit_requested.connect(self.quit)
         self.island.hotkey_status_changed.connect(self._on_hotkey_status)
+        self.island.timer_finished.connect(self._on_timer_finished)
 
         self._setup_tray()
         want_startup = bool(self.config["behavior"].get("launch_at_startup", True))
@@ -181,6 +182,14 @@ class DynamicIslandApp:
             msg,
             QSystemTrayIcon.MessageIcon.Warning,
             4500,
+        )
+
+    def _on_timer_finished(self, label: str) -> None:
+        self.tray.showMessage(
+            "Dynamic Island Timer",
+            f"{label} completed!",
+            QSystemTrayIcon.MessageIcon.Information,
+            5000,
         )
 
     def quit(self) -> None:

@@ -36,6 +36,7 @@ from PyQt6.QtGui import (
     QPainterPath,
     QPaintEvent,
     QPen,
+    QPixmap,
     QPolygonF,
     QRadialGradient,
     QWheelEvent,
@@ -43,9 +44,11 @@ from PyQt6.QtGui import (
 from PyQt6.QtWidgets import QApplication, QMenu, QWidget
 
 from icon_loader import IconLoader
+from media_utils import MediaController
 from win_utils import (
     BrightnessController,
     ForegroundEventHook,
+    VolumeController,
     apply_acrylic_blur,
     apply_overlay_exstyle,
     get_battery_status,
@@ -85,6 +88,7 @@ class DynamicIslandWidget(QWidget):
     remove_tab_requested = pyqtSignal(int)
     quit_requested = pyqtSignal()
     hotkey_status_changed = pyqtSignal(str, object)
+    timer_finished = pyqtSignal(str)
 
     def __init__(
         self,
@@ -127,6 +131,8 @@ class DynamicIslandWidget(QWidget):
         self._dragging_tab: bool = False
         self._drag_reordered: bool = False
         self._last_acrylic_state: tuple[bool, int, int, int, int, int, int] | None = None
+        self._shell_cache_pm: QPixmap | None = None
+        self._shell_cache_key: tuple | None = None
 
         # Keyboard-launch mode (triggered via global hotkey, e.g. Ctrl+Space)
         self._keyboard_mode: bool = False
@@ -144,16 +150,36 @@ class DynamicIslandWidget(QWidget):
         self._battery_pct: int | None = None
         self._battery_charging: bool = False
 
-        # Creative Solar Liquid brightness control
+        # Creative Solar Liquid brightness / System Volume control
         self._brightness_ctrl = BrightnessController()
         self._brightness: int | None = self._brightness_ctrl.get_brightness()
         self._brightness_read_at: float = time.monotonic()
+        self._volume_ctrl = VolumeController()
+        self._volume, self._volume_muted = self._volume_ctrl.get_volume()
+        self._volume_read_at: float = time.monotonic()
+        self._capsule_mode: str = "brightness" if self._brightness is not None else "volume"
         self._brightness_dragging: bool = False
-        self._brightness_hover: str = ""  # "", "down", "track", "up"
+        self._brightness_hover: str = ""  # "", "mode", "down", "track", "up"
         self._bright_capsule_rect: QRectF = QRectF()
+        self._capsule_mode_rect: QRectF = QRectF()
         self._bright_track_rect: QRectF = QRectF()
         self._bright_down_rect: QRectF = QRectF()
         self._bright_up_rect: QRectF = QRectF()
+
+        # Live Media (SMTC) & Quick Timer / Pomodoro state
+        self._media = MediaController()
+        self._media.media_updated.connect(self._on_media_updated)
+        self._media_rects: dict[str, QRectF] = {}
+        self._hovered_media_btn: str = ""
+        self._wave_phase: float = 0.0
+
+        self._timer_total_sec: int = 0
+        self._timer_remaining_sec: int = 0
+        self._timer_running: bool = False
+        self._timer_label: str = "Focus"
+        self._timer_done_flash: bool = False
+        self._timer_rects: dict[str, QRectF] = {}
+        self._hovered_timer_btn: str = ""
 
         self._setup_window_flags()
         self._setup_animations_and_timers()
@@ -176,6 +202,15 @@ class DynamicIslandWidget(QWidget):
         self._anim.valueChanged.connect(self._on_anim_value)
         self._anim.finished.connect(self._on_anim_finished)
 
+        # 120Hz ProMotion physical spring state
+        self._spring_target: float = 0.0
+        self._spring_vel: float = 0.0
+        self._spring_last_ts: float = 0.0
+        self._spring_timer = QTimer(self)
+        self._spring_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._spring_timer.setInterval(8)
+        self._spring_timer.timeout.connect(self._tick_spring)
+
         self._hover_timer = QTimer(self)
         self._hover_timer.setSingleShot(True)
         self._hover_timer.timeout.connect(self.expand)
@@ -197,8 +232,17 @@ class DynamicIslandWidget(QWidget):
         self._flash_timer.timeout.connect(self._clear_flash)
 
         self._dock_timer = QTimer(self)
-        self._dock_timer.setInterval(16)
+        self._dock_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._dock_timer.setInterval(8)
         self._dock_timer.timeout.connect(self._tick_dock_magnification)
+
+        self._wave_timer = QTimer(self)
+        self._wave_timer.setInterval(120)
+        self._wave_timer.timeout.connect(self._tick_waveform)
+
+        self._countdown_timer = QTimer(self)
+        self._countdown_timer.setInterval(1000)
+        self._countdown_timer.timeout.connect(self._tick_countdown)
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
@@ -212,6 +256,9 @@ class DynamicIslandWidget(QWidget):
         self._fg_hook.stop()
         self._fullscreen_timer.stop()
         self._clock_timer.stop()
+        self._wave_timer.stop()
+        self._countdown_timer.stop()
+        self._media.stop()
         unregister_global_hotkey(int(self.winId()), HOTKEY_ID)
         super().closeEvent(event)
 
@@ -286,6 +333,10 @@ class DynamicIslandWidget(QWidget):
                 if not self._manually_hidden:
                     self.show()
 
+        show_media = bool(config["appearance"].get("show_media", True))
+        self._media.set_enabled(show_media and not self._manually_hidden and not self._hidden_by_fullscreen)
+
+        self._shell_cache_key = None
         self.update()
         self._sync_acrylic_blur()
 
@@ -297,10 +348,23 @@ class DynamicIslandWidget(QWidget):
         primary = QApplication.primaryScreen()
         return primary.geometry() if primary else screens[0].geometry()
 
+    def _activity_bar_active(self) -> bool:
+        show_media = bool(self.config["appearance"].get("show_media", True))
+        media_on = show_media and self._media.has_session
+        timer_on = self._timer_remaining_sec > 0 or self._timer_done_flash
+        return media_on or timer_on
+
+    def _effective_expanded_height(self) -> float:
+        base_eh = float(self.config["appearance"]["expanded_height"])
+        return base_eh + (34.0 if self._activity_bar_active() else 0.0)
+
+    def _is_animating(self) -> bool:
+        return self._spring_timer.isActive() or self._anim.state() == QVariantAnimation.State.Running
+
     def _reposition_window(self, expanded_mode: bool | None = None) -> None:
         app_cfg = self.config["appearance"]
         if expanded_mode is None:
-            expanded_mode = self._is_expanded or self._anim.state() == QVariantAnimation.State.Running
+            expanded_mode = self._is_expanded or self._is_animating()
         self._expanded_bounds_active = expanded_mode
 
         cw = int(app_cfg["collapsed_width"])
@@ -311,7 +375,7 @@ class DynamicIslandWidget(QWidget):
 
         if expanded_mode:
             max_w = max(cw, int(app_cfg["expanded_width"]))
-            max_h = max(ch, int(app_cfg["expanded_height"]))
+            max_h = max(ch, int(self._effective_expanded_height()))
             pad = SHADOW_PAD
             win_w = int(max_w * 1.08) + pad * 2
             win_h = int(max_h * 1.08) + pad * 2 + 12
@@ -332,7 +396,7 @@ class DynamicIslandWidget(QWidget):
         cw = float(app_cfg["collapsed_width"])
         ch = float(app_cfg["collapsed_height"])
         ew = float(app_cfg["expanded_width"])
-        eh = float(app_cfg["expanded_height"])
+        eh = self._effective_expanded_height()
 
         # Clamp width/height safely; allow slim top-edge handle line when collapsed
         w = max(50.0, _lerp(cw, ew, p))
@@ -345,7 +409,7 @@ class DynamicIslandWidget(QWidget):
     def _clock_needed(self) -> bool:
         if self._manually_hidden or self._hidden_by_fullscreen:
             return False
-        if self._is_expanded or self._anim.state() == QVariantAnimation.State.Running:
+        if self._is_expanded or self._is_animating():
             return True
         return float(self.config["appearance"].get("collapsed_height", 6)) >= 18.0
 
@@ -405,10 +469,14 @@ class DynamicIslandWidget(QWidget):
         self._manually_hidden = hidden
         if hidden:
             self._clock_timer.stop()
+            self._wave_timer.stop()
+            self._media.set_enabled(False)
             self.hide()
         elif not self._hidden_by_fullscreen:
             self.show()
             self._refresh_clock_and_battery()
+            self._media.set_enabled(bool(self.config["appearance"].get("show_media", True)))
+            self._sync_waveform_timer()
 
     def expand(self) -> None:
         self._collapse_timer.stop()
@@ -417,11 +485,148 @@ class DynamicIslandWidget(QWidget):
             if b is not None:
                 self._brightness = b
             self._brightness_read_at = time.monotonic()
-        if self._is_expanded and self._anim.state() != QVariantAnimation.State.Running:
+        if (time.monotonic() - self._volume_read_at) > 4.0 and not self._brightness_dragging:
+            v, m = self._volume_ctrl.get_volume()
+            if v is not None:
+                self._volume, self._volume_muted = v, m
+            self._volume_read_at = time.monotonic()
+        if self._is_expanded and not self._is_animating():
             return
         self._is_expanded = True
         self._refresh_clock_and_battery()
         self._start_animation(1.0, expanding=True)
+
+    def _capsule_available(self) -> tuple[bool, bool]:
+        app_cfg = self.config["appearance"]
+        can_b = bool(app_cfg.get("show_brightness", True)) and self._brightness is not None
+        can_v = bool(app_cfg.get("show_volume", True)) and self._volume is not None
+        return can_b, can_v
+
+    def _active_capsule_mode(self) -> str | None:
+        can_b, can_v = self._capsule_available()
+        if self._capsule_mode == "volume" and can_v:
+            return "volume"
+        if self._capsule_mode == "brightness" and can_b:
+            return "brightness"
+        if can_b:
+            return "brightness"
+        if can_v:
+            return "volume"
+        return None
+
+    def _set_capsule_value(self, level: int) -> None:
+        clamped = max(0, min(100, int(level)))
+        mode = self._active_capsule_mode()
+        if mode == "volume":
+            self._volume = clamped
+            self._volume_muted = clamped == 0
+            self._volume_read_at = time.monotonic()
+            self._volume_ctrl.set_volume(clamped)
+            self.update()
+        elif mode == "brightness":
+            self._set_brightness(clamped)
+
+    def _get_capsule_value(self) -> int | None:
+        mode = self._active_capsule_mode()
+        if mode == "volume":
+            return 0 if self._volume_muted else self._volume
+        if mode == "brightness":
+            return self._brightness
+        return None
+
+    def _toggle_capsule_mode(self) -> None:
+        can_b, can_v = self._capsule_available()
+        if can_b and can_v:
+            self._capsule_mode = "volume" if self._active_capsule_mode() == "brightness" else "brightness"
+            self.update()
+        elif can_v:
+            self._volume_muted = self._volume_ctrl.toggle_mute()
+            self.update()
+
+    # ── Live Media & Timer / Pomodoro Helpers ──────────────────────────────
+
+    def _sync_waveform_timer(self) -> None:
+        show_media = bool(self.config["appearance"].get("show_media", True))
+        need_wave = (
+            show_media
+            and self._media.has_session
+            and self._media.is_playing
+            and not self._manually_hidden
+            and not self._hidden_by_fullscreen
+            and (self._is_expanded or float(self.config["appearance"].get("collapsed_height", 6)) >= 18.0)
+        )
+        if need_wave:
+            if not self._wave_timer.isActive():
+                self._wave_timer.start()
+        else:
+            self._wave_timer.stop()
+
+    def _tick_waveform(self) -> None:
+        self._wave_phase = (self._wave_phase + 0.55) % (math.tau * 4.0)
+        self.update()
+
+    def _on_media_updated(self) -> None:
+        if self._expanded_bounds_active:
+            self._reposition_window(expanded_mode=True)
+        self._sync_waveform_timer()
+        self.update()
+
+    def start_timer(self, seconds: int, label: str = "Focus") -> None:
+        self._timer_total_sec = max(1, int(seconds))
+        self._timer_remaining_sec = self._timer_total_sec
+        self._timer_label = label
+        self._timer_running = True
+        self._timer_done_flash = False
+        self._countdown_timer.start()
+        if self._expanded_bounds_active:
+            self._reposition_window(expanded_mode=True)
+        self.update()
+
+    def toggle_timer_pause(self) -> None:
+        if self._timer_remaining_sec <= 0:
+            return
+        self._timer_running = not self._timer_running
+        if self._timer_running:
+            self._countdown_timer.start()
+        else:
+            self._countdown_timer.stop()
+        self.update()
+
+    def stop_timer(self) -> None:
+        self._countdown_timer.stop()
+        self._timer_total_sec = 0
+        self._timer_remaining_sec = 0
+        self._timer_running = False
+        self._timer_done_flash = False
+        if self._expanded_bounds_active:
+            self._reposition_window(expanded_mode=True)
+        self.update()
+
+    def _tick_countdown(self) -> None:
+        if not self._timer_running or self._timer_remaining_sec <= 0:
+            self._countdown_timer.stop()
+            return
+        self._timer_remaining_sec -= 1
+        if self._timer_remaining_sec <= 0:
+            self._timer_running = False
+            self._countdown_timer.stop()
+            self._timer_done_flash = True
+            self.timer_finished.emit(self._timer_label)
+            QApplication.beep()
+            QTimer.singleShot(4500, self._clear_timer_done_flash)
+        self.update()
+
+    def _clear_timer_done_flash(self) -> None:
+        self._timer_done_flash = False
+        if self._expanded_bounds_active:
+            self._reposition_window(expanded_mode=True)
+        self.update()
+
+    @staticmethod
+    def _format_timer(seconds: int) -> str:
+        m, s = divmod(max(0, int(seconds)), 60)
+        h, m = divmod(m, 60)
+        return f"{h}:{m:02d}:{s:02d}" if h > 0 else f"{m:02d}:{s:02d}"
 
     def _set_brightness(self, level: int) -> None:
         clamped = max(0, min(100, int(level)))
@@ -444,7 +649,7 @@ class DynamicIslandWidget(QWidget):
         was_kb = self._keyboard_mode
         prev_fg = self._prev_fg_hwnd
         self._exit_keyboard_mode()
-        if not self._is_expanded and self._anim.state() != QVariantAnimation.State.Running:
+        if not self._is_expanded and not self._is_animating():
             return
         self._is_expanded = False
         self._hovered_tab_idx = -1
@@ -560,30 +765,58 @@ class DynamicIslandWidget(QWidget):
 
     def _start_animation(self, target: float, expanding: bool) -> None:
         beh = self.config["behavior"]
-        duration = max(100, int(beh.get("animation_duration_ms", 240)))
+        duration = max(100, int(beh.get("animation_duration_ms", 280)))
         style = beh.get("animation_style", "spring")
 
         if not self._expanded_bounds_active:
             self._reposition_window(expanded_mode=True)
 
         self._anim.stop()
+
+        if style == "spring":
+            self._spring_target = float(target)
+            self._spring_last_ts = time.monotonic()
+            if not self._spring_timer.isActive():
+                self._spring_timer.start()
+            return
+
+        self._spring_timer.stop()
+        self._spring_vel = 0.0
         self._anim.setDuration(duration if expanding else int(duration * 0.8))
         self._anim.setStartValue(self._progress)
         self._anim.setEndValue(target)
 
-        if style == "spring":
-            if expanding:
-                curve = QEasingCurve(QEasingCurve.Type.OutBack)
-                curve.setOvershoot(0.42)
-            else:
-                curve = QEasingCurve(QEasingCurve.Type.OutCubic)
-        elif style == "snappy":
+        if style == "snappy":
             curve = QEasingCurve(QEasingCurve.Type.OutExpo)
         else:
             curve = QEasingCurve(QEasingCurve.Type.InOutCubic)
 
         self._anim.setEasingCurve(curve)
         self._anim.start()
+
+    def _tick_spring(self) -> None:
+        now = time.monotonic()
+        dt = max(0.002, min(0.032, now - self._spring_last_ts))
+        self._spring_last_ts = now
+
+        duration_s = max(0.12, int(self.config["behavior"].get("animation_duration_ms", 280)) / 1000.0)
+        w0 = 6.2 / duration_s
+        zeta = 0.72 if self._spring_target > 0.5 else 0.94
+
+        sub_dt = dt * 0.5
+        for _ in range(2):
+            accel = -(w0 * w0) * (self._progress - self._spring_target) - (2.0 * zeta * w0) * self._spring_vel
+            self._spring_vel += accel * sub_dt
+            self._progress += self._spring_vel * sub_dt
+
+        if abs(self._progress - self._spring_target) < 0.0012 and abs(self._spring_vel) < 0.015:
+            self._spring_timer.stop()
+            self._spring_vel = 0.0
+            self._on_anim_finished()
+            return
+
+        self._sync_acrylic_blur()
+        self.update()
 
     def _on_anim_value(self, value: float) -> None:
         self._progress = float(value)
@@ -635,8 +868,8 @@ class DynamicIslandWidget(QWidget):
 
             cur = self._dock_scales[i]
             diff = target - cur
-            if abs(diff) > 0.003:
-                self._dock_scales[i] = cur + diff * 0.28
+            if abs(diff) > 0.0025:
+                self._dock_scales[i] = cur + diff * 0.22
                 changed = True
             else:
                 self._dock_scales[i] = target
@@ -668,6 +901,8 @@ class DynamicIslandWidget(QWidget):
         self._hover_timer.stop()
         self._hovered_tab_idx = -1
         self._hovered_action = ""
+        self._hovered_media_btn = ""
+        self._hovered_timer_btn = ""
         self._brightness_hover = ""
         self._glass_cursor = None
         if self._dock_mouse_x is not None:
@@ -689,7 +924,7 @@ class DynamicIslandWidget(QWidget):
         pill = self._pill_rect()
 
         if self._brightness_dragging:
-            self._set_brightness(self._brightness_from_x(pos.x()))
+            self._set_capsule_value(self._brightness_from_x(pos.x()))
             return
 
         if self._drag_tab_idx != -1 and self._drag_start_pos is not None:
@@ -726,23 +961,36 @@ class DynamicIslandWidget(QWidget):
         new_tab = -1
         new_action = ""
         new_b_hover = ""
+        new_media_hov = ""
+        new_timer_hov = ""
         dock_active = False
         if self._progress > 0.55:
-            if self._bright_down_rect.contains(pos):
+            if self._capsule_mode_rect.contains(pos):
+                new_b_hover = "mode"
+            elif self._bright_down_rect.contains(pos):
                 new_b_hover = "down"
             elif self._bright_up_rect.contains(pos):
                 new_b_hover = "up"
             elif self._bright_track_rect.adjusted(-4, -5, 4, 5).contains(pos):
                 new_b_hover = "track"
 
-            row_top_approx = pill.top() + 38.0
+            for mkey, mrect in self._media_rects.items():
+                if mrect.contains(pos):
+                    new_media_hov = mkey
+                    break
+            for tkey, trect in self._timer_rects.items():
+                if trect.contains(pos):
+                    new_timer_hov = tkey
+                    break
+
+            row_top_approx = pill.top() + (70.0 if self._activity_bar_active() else 38.0)
             if pos.y() >= row_top_approx and pill.contains(pos):
                 dock_active = True
                 self._dock_mouse_x = pos.x()
                 if not self._dock_timer.isActive():
                     self._dock_timer.start()
 
-            if not new_b_hover:
+            if not new_b_hover and not new_media_hov and not new_timer_hov:
                 for idx, rect in enumerate(self._tab_rects):
                     if rect.contains(pos):
                         new_tab = idx
@@ -784,13 +1032,17 @@ class DynamicIslandWidget(QWidget):
             new_tab != self._hovered_tab_idx
             or new_action != self._hovered_action
             or new_b_hover != self._brightness_hover
+            or new_media_hov != self._hovered_media_btn
+            or new_timer_hov != self._hovered_timer_btn
         ):
             self._hovered_tab_idx = new_tab
             self._hovered_action = new_action
             self._brightness_hover = new_b_hover
+            self._hovered_media_btn = new_media_hov
+            self._hovered_timer_btn = new_timer_hov
             self.setCursor(
                 Qt.CursorShape.PointingHandCursor
-                if (new_tab != -1 or new_action or new_b_hover)
+                if (new_tab != -1 or new_action or new_b_hover or new_media_hov or new_timer_hov)
                 else Qt.CursorShape.ArrowCursor
             )
             self.update()
@@ -817,17 +1069,41 @@ class DynamicIslandWidget(QWidget):
             self.expand()
             return
 
-        # Check creative Solar Brightness controls
-        if self._brightness is not None:
+        # Check Brightness / Volume Vernier Capsule controls
+        cap_val = self._get_capsule_value()
+        if cap_val is not None:
+            if self._capsule_mode_rect.contains(pos):
+                self._toggle_capsule_mode()
+                return
             if self._bright_down_rect.contains(pos):
-                self._set_brightness(self._brightness - 10)
+                self._set_capsule_value(cap_val - 10)
                 return
             if self._bright_up_rect.contains(pos):
-                self._set_brightness(self._brightness + 10)
+                self._set_capsule_value(cap_val + 10)
                 return
             if self._bright_track_rect.adjusted(-4, -5, 4, 5).contains(pos):
                 self._brightness_dragging = True
-                self._set_brightness(self._brightness_from_x(pos.x()))
+                self._set_capsule_value(self._brightness_from_x(pos.x()))
+                return
+
+        # Check Live Media transport controls
+        for mkey, mrect in self._media_rects.items():
+            if mrect.contains(pos):
+                if mkey == "prev":
+                    self._media.prev_track()
+                elif mkey == "play":
+                    self._media.play_pause()
+                elif mkey == "next":
+                    self._media.next_track()
+                return
+
+        # Check Timer controls
+        for tkey, trect in self._timer_rects.items():
+            if trect.contains(pos):
+                if tkey == "toggle":
+                    self.toggle_timer_pause()
+                elif tkey == "stop":
+                    self.stop_timer()
                 return
 
         # Check action buttons
@@ -840,6 +1116,8 @@ class DynamicIslandWidget(QWidget):
                     self.add_tab_requested.emit()
                 elif key == "settings":
                     self.open_settings_requested.emit()
+                elif key == "timer":
+                    self._show_timer_menu(event.globalPosition().toPoint())
                 return
 
         # Check tab tiles (start potential click or horizontal drag-to-reorder)
@@ -888,14 +1166,15 @@ class DynamicIslandWidget(QWidget):
 
     def wheelEvent(self, event: QWheelEvent) -> None:  # noqa: N802
         pos = QPointF(event.position())
+        cap_val = self._get_capsule_value()
         if (
             self._is_expanded
-            and self._brightness is not None
+            and cap_val is not None
             and self._bright_capsule_rect.adjusted(-6, -4, 6, 4).contains(pos)
         ):
             delta = event.angleDelta().y() or event.angleDelta().x()
             step = 5 if delta > 0 else -5
-            self._set_brightness(self._brightness + step)
+            self._set_capsule_value(cap_val + step)
             event.accept()
             return
 
@@ -1015,11 +1294,44 @@ class DynamicIslandWidget(QWidget):
             delay = int(self.config["behavior"].get("collapse_delay_ms", 160))
             self._collapse_timer.start(max(40, delay))
 
+    def _populate_timer_menu(self, menu: QMenu) -> dict[Any, Any]:
+        actions: dict[Any, Any] = {}
+        if self._timer_remaining_sec > 0:
+            lbl = "Pause Timer" if self._timer_running else "Resume Timer"
+            actions[menu.addAction(lbl)] = ("toggle", None)
+            actions[menu.addAction("Stop Timer")] = ("stop", None)
+            menu.addSeparator()
+        for mins, title in ((25, "25m Pomodoro Focus"), (5, "5m Short Break"), (10, "10m Timer"), (1, "1m Quick Timer")):
+            actions[menu.addAction(title)] = ("start", (mins * 60, title.split(" ", 1)[1]))
+        return actions
+
+    def _show_timer_menu(self, global_pos) -> None:
+        menu = QMenu(self)
+        menu.setStyleSheet(self._menu_stylesheet())
+        actions = self._populate_timer_menu(menu)
+        self._menu_open = True
+        self._collapse_timer.stop()
+        try:
+            chosen = menu.exec(global_pos)
+        finally:
+            self._menu_open = False
+        if chosen in actions:
+            kind, arg = actions[chosen]
+            if kind == "toggle":
+                self.toggle_timer_pause()
+            elif kind == "stop":
+                self.stop_timer()
+            elif kind == "start":
+                self.start_timer(*arg)
+
     def _show_island_context_menu(self, global_pos) -> None:
         menu = QMenu(self)
         menu.setStyleSheet(self._menu_stylesheet())
         pin_act = menu.addAction("Unpin Island" if self._is_pinned else "Pin Expanded")
         add_act = menu.addAction("Add New Tab...")
+        timer_menu = menu.addMenu("Timer / Pomodoro")
+        timer_menu.setStyleSheet(self._menu_stylesheet())
+        timer_actions = self._populate_timer_menu(timer_menu)
         settings_act = menu.addAction("Customize Island...")
         menu.addSeparator()
         hide_act = menu.addAction("Hide Island")
@@ -1039,6 +1351,14 @@ class DynamicIslandWidget(QWidget):
             self.update()
         elif chosen == add_act:
             self.add_tab_requested.emit()
+        elif chosen in timer_actions:
+            kind, arg = timer_actions[chosen]
+            if kind == "toggle":
+                self.toggle_timer_pause()
+            elif kind == "stop":
+                self.stop_timer()
+            elif kind == "start":
+                self.start_timer(*arg)
         elif chosen == settings_act:
             self.open_settings_requested.emit()
         elif chosen == hide_act:
@@ -1078,59 +1398,82 @@ class DynamicIslandWidget(QWidget):
         painter.setPen(color)
         painter.drawText(rect, flags, text)
 
-    def paintEvent(self, event: QPaintEvent) -> None:  # noqa: N802
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
-        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-
-        app_cfg = self.config["appearance"]
+    def _get_shell_pixmap(
+        self,
+        pill: QRectF,
+        pill_path: QPainterPath,
+        radius: float,
+        clamped_p: float,
+        app_cfg: dict[str, Any],
+    ) -> QPixmap:
+        """Render & cache the static drop shadow + glass pill shell to avoid per-frame rebuilds."""
         frosted = bool(app_cfg.get("frosted_glass", True))
         liquid = bool(app_cfg.get("liquid_glass", True))
         prism = bool(app_cfg.get("prism_glass", True))
-        p = self._progress
-        clamped_p = max(0.0, min(1.0, p))
-        pill = self._pill_rect(p)
+        dpr = self.devicePixelRatioF()
+        bg_opacity = int(app_cfg.get("bg_opacity", 148 if (prism or liquid) else 240))
+        border_w = float(app_cfg.get("border_width", 1.4 if (prism or liquid) else 1.15))
+        border_alpha = int(app_cfg.get("border_opacity", 58 if frosted else 210))
 
-        rc = float(app_cfg.get("corner_radius_collapsed", 17))
-        re = float(app_cfg.get("corner_radius_expanded", 26))
-        radius = min(pill.height() / 2.0, _lerp(rc, re, clamped_p))
+        key = (
+            self.width(),
+            self.height(),
+            round(dpr, 2),
+            round(clamped_p, 4),
+            round(pill.x(), 2),
+            round(pill.y(), 2),
+            round(pill.width(), 2),
+            round(pill.height(), 2),
+            round(radius, 2),
+            frosted,
+            liquid,
+            prism,
+            app_cfg.get("bg_color", "#141824"),
+            bg_opacity,
+            app_cfg.get("border_color", "#FFFFFF"),
+            border_alpha,
+            border_w,
+        )
+        if key == self._shell_cache_key and self._shell_cache_pm is not None:
+            return self._shell_cache_pm
+
+        pm = QPixmap(max(1, int(round(self.width() * dpr))), max(1, int(round(self.height() * dpr))))
+        pm.setDevicePixelRatio(dpr)
+        pm.fill(Qt.GlobalColor.transparent)
+
+        sp = QPainter(pm)
+        sp.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
         # 1. Subtle soft drop shadow (layered rounded paths; tight to avoid big hit area)
-        for i in range(3):
-            spread = (3 - i) * 1.6
-            shadow_alpha = int((14 + 16 * clamped_p) * ((i + 1) / 3.0))
-            s_rect = pill.adjusted(-spread * 0.5, spread * 0.35, spread * 0.5, spread)
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor(0, 0, 0, shadow_alpha))
-            painter.drawRoundedRect(s_rect, radius + spread * 0.4, radius + spread * 0.4)
+        for i in range(4):
+            spread = (4 - i) * 1.45
+            shadow_alpha = int((10 + 14 * clamped_p) * ((i + 1) / 4.0))
+            s_rect = pill.adjusted(-spread * 0.45, spread * 0.3, spread * 0.45, spread * 0.95)
+            sp.setPen(Qt.PenStyle.NoPen)
+            sp.setBrush(QColor(0, 0, 0, shadow_alpha))
+            sp.drawRoundedRect(s_rect, radius + spread * 0.4, radius + spread * 0.4)
 
-        # 2. Pill background + Prism / Liquid Glass optical layers
-        pill_path = QPainterPath()
-        pill_path.addRoundedRect(pill, radius, radius)
-
-        bg_opacity = int(app_cfg.get("bg_opacity", 148 if (prism or liquid) else 240))
-        bg_color = _qcolor(app_cfg.get("bg_color", "#141824"), bg_opacity)
-        painter.fillPath(pill_path, bg_color)
+        # 2. Pill background + Prism / Liquid Glass / OLED Titanium optical layers
+        bg_color = _qcolor(app_cfg.get("bg_color", "#050508"), bg_opacity)
+        is_oled = bg_color.lightness() < 28
+        sp.fillPath(pill_path, bg_color)
 
         if prism or liquid:
-            # Top curved specular lens highlight + bottom internal light bounce
             top_lens = QLinearGradient(pill.topLeft(), pill.bottomLeft())
-            top_lens.setColorAt(0.0, QColor(255, 255, 255, int(82 + 16 * clamped_p)))
-            top_lens.setColorAt(0.24, QColor(240, 248, 255, 30))
-            top_lens.setColorAt(0.58, QColor(255, 255, 255, 5))
-            top_lens.setColorAt(0.84, QColor(255, 255, 255, 10))
-            top_lens.setColorAt(1.0, QColor(235, 245, 255, int(42 + 10 * clamped_p)))
-            painter.fillPath(pill_path, top_lens)
+            top_alpha = int((52 if is_oled else 82) + 14 * clamped_p)
+            top_lens.setColorAt(0.0, QColor(255, 255, 255, top_alpha))
+            top_lens.setColorAt(0.22, QColor(240, 248, 255, 16 if is_oled else 30))
+            top_lens.setColorAt(0.58, QColor(255, 255, 255, 2 if is_oled else 5))
+            top_lens.setColorAt(0.84, QColor(255, 255, 255, 5 if is_oled else 10))
+            top_lens.setColorAt(1.0, QColor(235, 245, 255, int((24 if is_oled else 42) + 8 * clamped_p)))
+            sp.fillPath(pill_path, top_lens)
 
-            # Cut-crystal diagonal Prism Glass refraction facets
             if prism and pill.height() >= 14.0:
-                painter.save()
-                painter.setClipPath(pill_path)
-                pw, ph = pill.width(), pill.height()
+                sp.save()
+                sp.setClipPath(pill_path)
+                pw = pill.width()
                 pl, pt, pr, pb = pill.left(), pill.top(), pill.right(), pill.bottom()
 
-                # Facet 1: Cool ice-crystal diagonal plane (top-left)
                 facet1 = QPolygonF([
                     QPointF(pl, pt),
                     QPointF(pl + pw * 0.58, pt),
@@ -1141,11 +1484,10 @@ class DynamicIslandWidget(QWidget):
                 f1_grad.setColorAt(0.0, QColor(185, 235, 255, int(30 * clamped_p + 12)))
                 f1_grad.setColorAt(0.65, QColor(255, 255, 255, 10))
                 f1_grad.setColorAt(1.0, QColor(255, 255, 255, 0))
-                painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(f1_grad)
-                painter.drawPolygon(facet1)
+                sp.setPen(Qt.PenStyle.NoPen)
+                sp.setBrush(f1_grad)
+                sp.drawPolygon(facet1)
 
-                # Facet 2: Cross-bevel prism plane (right-side lavender/rose catch)
                 facet2 = QPolygonF([
                     QPointF(pl + pw * 0.48, pt),
                     QPointF(pr, pt),
@@ -1156,50 +1498,24 @@ class DynamicIslandWidget(QWidget):
                 f2_grad.setColorAt(0.0, QColor(225, 195, 255, int(26 * clamped_p + 10)))
                 f2_grad.setColorAt(0.55, QColor(255, 230, 248, 9))
                 f2_grad.setColorAt(1.0, QColor(255, 255, 255, 0))
-                painter.setBrush(f2_grad)
-                painter.drawPolygon(facet2)
+                sp.setBrush(f2_grad)
+                sp.drawPolygon(facet2)
 
-                # Crisp hairline bevel creases separating crystal planes
                 crease1 = QLinearGradient(QPointF(pl + pw * 0.58, pt), QPointF(pl + pw * 0.34, pb))
                 crease1.setColorAt(0.0, QColor(255, 255, 255, 52))
                 crease1.setColorAt(0.5, QColor(195, 238, 255, 26))
                 crease1.setColorAt(1.0, QColor(255, 255, 255, 8))
-                painter.setPen(QPen(crease1, 0.8))
-                painter.drawLine(QPointF(pl + pw * 0.58, pt), QPointF(pl + pw * 0.34, pb))
+                sp.setPen(QPen(crease1, 0.8))
+                sp.drawLine(QPointF(pl + pw * 0.58, pt), QPointF(pl + pw * 0.34, pb))
 
                 crease2 = QLinearGradient(QPointF(pl + pw * 0.48, pt), QPointF(pl + pw * 0.72, pb))
                 crease2.setColorAt(0.0, QColor(255, 255, 255, 34))
                 crease2.setColorAt(0.5, QColor(232, 210, 255, 22))
                 crease2.setColorAt(1.0, QColor(255, 255, 255, 10))
-                painter.setPen(QPen(crease2, 0.75))
-                painter.drawLine(QPointF(pl + pw * 0.48, pt), QPointF(pl + pw * 0.72, pb))
-                painter.restore()
+                sp.setPen(QPen(crease2, 0.75))
+                sp.drawLine(QPointF(pl + pw * 0.48, pt), QPointF(pl + pw * 0.72, pb))
+                sp.restore()
 
-            # Interactive light catch following pointer (twin-lobe dispersion in Prism mode)
-            if self._glass_cursor is not None:
-                r_glow = 105.0 + 40.0 * clamped_p
-                if prism:
-                    c1 = QPointF(self._glass_cursor.x() - 10.0, self._glass_cursor.y())
-                    g1 = QRadialGradient(c1, r_glow)
-                    g1.setColorAt(0.0, QColor(175, 235, 255, 38))
-                    g1.setColorAt(0.5, QColor(215, 242, 255, 12))
-                    g1.setColorAt(1.0, QColor(255, 255, 255, 0))
-                    painter.fillPath(pill_path, g1)
-
-                    c2 = QPointF(self._glass_cursor.x() + 10.0, self._glass_cursor.y())
-                    g2 = QRadialGradient(c2, r_glow)
-                    g2.setColorAt(0.0, QColor(240, 215, 255, 34))
-                    g2.setColorAt(0.5, QColor(255, 235, 248, 10))
-                    g2.setColorAt(1.0, QColor(255, 255, 255, 0))
-                    painter.fillPath(pill_path, g2)
-                else:
-                    glow = QRadialGradient(self._glass_cursor, r_glow)
-                    glow.setColorAt(0.0, QColor(255, 255, 255, 52))
-                    glow.setColorAt(0.45, QColor(225, 240, 255, 18))
-                    glow.setColorAt(1.0, QColor(255, 255, 255, 0))
-                    painter.fillPath(pill_path, glow)
-
-            # Inner counter-bevel caustic rim (skip when collapsed into ultra-slim line)
             if pill.height() >= 14.0:
                 inner_rect = pill.adjusted(1.3, 1.3, -1.3, -1.3)
                 inner_path = QPainterPath()
@@ -1215,12 +1531,10 @@ class DynamicIslandWidget(QWidget):
                     inner_rim.setColorAt(0.35, QColor(255, 255, 255, 26))
                     inner_rim.setColorAt(0.78, QColor(255, 255, 255, 14))
                     inner_rim.setColorAt(1.0, QColor(225, 240, 255, 64))
-                painter.setPen(QPen(inner_rim, 0.95))
-                painter.setBrush(Qt.BrushStyle.NoBrush)
-                painter.drawPath(inner_path)
+                sp.setPen(QPen(inner_rim, 0.95))
+                sp.setBrush(Qt.BrushStyle.NoBrush)
+                sp.drawPath(inner_path)
 
-            # Outer optical bevel rim (spectral dispersion in Prism Glass)
-            border_w = float(app_cfg.get("border_width", 1.4))
             if border_w > 0:
                 rim = QLinearGradient(pill.topLeft(), pill.bottomRight())
                 if prism:
@@ -1236,9 +1550,9 @@ class DynamicIslandWidget(QWidget):
                     rim.setColorAt(0.55, QColor(255, 255, 255, 62))
                     rim.setColorAt(0.82, QColor(230, 215, 255, 110))
                     rim.setColorAt(1.0, QColor(255, 255, 255, 185))
-                painter.setPen(QPen(rim, border_w))
-                painter.setBrush(Qt.BrushStyle.NoBrush)
-                painter.drawPath(pill_path)
+                sp.setPen(QPen(rim, border_w))
+                sp.setBrush(Qt.BrushStyle.NoBrush)
+                sp.drawPath(pill_path)
         else:
             sheen = QLinearGradient(pill.topLeft(), pill.bottomLeft())
             if frosted:
@@ -1248,15 +1562,66 @@ class DynamicIslandWidget(QWidget):
             else:
                 sheen.setColorAt(0.0, QColor(255, 255, 255, int(14 + 6 * clamped_p)))
                 sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
-            painter.fillPath(pill_path, sheen)
+            sp.fillPath(pill_path, sheen)
 
-            border_w = float(app_cfg.get("border_width", 1.15))
             if border_w > 0:
-                border_alpha = int(app_cfg.get("border_opacity", 58 if frosted else 210))
                 border_color = _qcolor(app_cfg.get("border_color", "#FFFFFF"), border_alpha)
-                painter.setPen(QPen(border_color, border_w))
-                painter.setBrush(Qt.BrushStyle.NoBrush)
-                painter.drawPath(pill_path)
+                sp.setPen(QPen(border_color, border_w))
+                sp.setBrush(Qt.BrushStyle.NoBrush)
+                sp.drawPath(pill_path)
+
+        sp.end()
+        self._shell_cache_pm = pm
+        self._shell_cache_key = key
+        return pm
+
+    def paintEvent(self, event: QPaintEvent) -> None:  # noqa: N802
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+
+        app_cfg = self.config["appearance"]
+        liquid = bool(app_cfg.get("liquid_glass", True))
+        prism = bool(app_cfg.get("prism_glass", True))
+        p = self._progress
+        clamped_p = max(0.0, min(1.0, p))
+        pill = self._pill_rect(p)
+
+        rc = float(app_cfg.get("corner_radius_collapsed", 17))
+        re = float(app_cfg.get("corner_radius_expanded", 26))
+        radius = min(pill.height() / 2.0, _lerp(rc, re, clamped_p))
+
+        pill_path = QPainterPath()
+        pill_path.addRoundedRect(pill, radius, radius)
+
+        # 1 & 2. Blit cached static drop shadow + glass pill shell
+        shell_pm = self._get_shell_pixmap(pill, pill_path, radius, clamped_p, app_cfg)
+        painter.drawPixmap(0, 0, shell_pm)
+
+        # 3. Interactive light catch following pointer (twin-lobe dispersion in Prism mode)
+        if (prism or liquid) and self._glass_cursor is not None:
+            r_glow = 105.0 + 40.0 * clamped_p
+            if prism:
+                c1 = QPointF(self._glass_cursor.x() - 10.0, self._glass_cursor.y())
+                g1 = QRadialGradient(c1, r_glow)
+                g1.setColorAt(0.0, QColor(175, 235, 255, 38))
+                g1.setColorAt(0.5, QColor(215, 242, 255, 12))
+                g1.setColorAt(1.0, QColor(255, 255, 255, 0))
+                painter.fillPath(pill_path, g1)
+
+                c2 = QPointF(self._glass_cursor.x() + 10.0, self._glass_cursor.y())
+                g2 = QRadialGradient(c2, r_glow)
+                g2.setColorAt(0.0, QColor(240, 215, 255, 34))
+                g2.setColorAt(0.5, QColor(255, 235, 248, 10))
+                g2.setColorAt(1.0, QColor(255, 255, 255, 0))
+                painter.fillPath(pill_path, g2)
+            else:
+                glow = QRadialGradient(self._glass_cursor, r_glow)
+                glow.setColorAt(0.0, QColor(255, 255, 255, 52))
+                glow.setColorAt(0.45, QColor(225, 240, 255, 18))
+                glow.setColorAt(1.0, QColor(255, 255, 255, 0))
+                painter.fillPath(pill_path, glow)
 
         painter.save()
         painter.setClipPath(pill_path)
@@ -1310,9 +1675,54 @@ class DynamicIslandWidget(QWidget):
         painter.setFont(font)
         painter.setPen(text_col)
         show_dots = bool(app_cfg.get("show_mini_dots_collapsed", True))
+        show_media = bool(app_cfg.get("show_media", True))
         tabs = self.config.get("tabs", [])
 
-        if show_dots and tabs:
+        timer_active = self._timer_remaining_sec > 0 or self._timer_done_flash
+        media_playing = show_media and self._media.has_session and self._media.is_playing
+
+        if timer_active:
+            time_rect = QRectF(dot_x + 9.0, pill.top(), pill.width() - 68.0, pill.height())
+            self._draw_crisp_text(
+                painter,
+                time_rect,
+                Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                self._time_str,
+                text_col,
+            )
+            t_txt = "Done!" if self._timer_done_flash else self._format_timer(self._timer_remaining_sec)
+            t_col = QColor("#30D158" if self._timer_done_flash else "#FFD60A")
+            t_col.setAlpha(int(240 * alpha))
+            painter.setFont(QFont(font_family, max(8, font_size - 1), QFont.Weight.Bold))
+            self._draw_crisp_text(
+                painter,
+                QRectF(pill.left(), pill.top(), pill.width() - 12.0, pill.height()),
+                Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
+                t_txt,
+                t_col,
+            )
+        elif media_playing:
+            time_rect = QRectF(dot_x + 9.0, pill.top(), pill.width() - 56.0, pill.height())
+            self._draw_crisp_text(
+                painter,
+                time_rect,
+                Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                self._time_str,
+                text_col,
+            )
+            # Compact 4-bar audio waveform visualizer on right
+            bar_w = 2.4
+            bar_gap = 2.2
+            start_x = pill.right() - 14.0 - 3 * (bar_w + bar_gap)
+            accent = _qcolor(app_cfg.get("accent_color", "#0A84FF"), int(235 * alpha))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(accent)
+            for b in range(4):
+                amp = 0.35 + 0.65 * abs(math.sin(self._wave_phase + b * 1.15))
+                bh = max(4.0, (pill.height() - 10.0) * amp)
+                bx = start_x + b * (bar_w + bar_gap)
+                painter.drawRoundedRect(QRectF(bx, dot_y - bh / 2.0, bar_w, bh), 1.2, 1.2)
+        elif show_dots and tabs:
             time_rect = QRectF(dot_x + 9.0, pill.top(), pill.width() - 78.0, pill.height())
             self._draw_crisp_text(
                 painter,
@@ -1447,15 +1857,18 @@ class DynamicIslandWidget(QWidget):
         btn_x = right_start - btn_sz
         accent_col = _qcolor(app_cfg.get("accent_color", "#0A84FF"), int(235 * alpha))
 
-        for key in ("settings", "add", "pin"):
+        for key in ("settings", "add", "timer", "pin"):
             rect = QRectF(btn_x, btn_y, btn_sz, btn_sz)
             self._action_rects[key] = rect
             is_hov = self._hovered_action == key
-            is_active_pin = key == "pin" and self._is_pinned
+            is_active_pin = (key == "pin" and self._is_pinned) or (
+                key == "timer" and (self._timer_remaining_sec > 0 or self._timer_done_flash)
+            )
 
             if is_active_pin:
-                bg_c = _qcolor(app_cfg.get("accent_color", "#0A84FF"), int((115 if is_hov else 85) * alpha))
-                bd_c = accent_col
+                active_hex = "#FFD60A" if key == "timer" else app_cfg.get("accent_color", "#0A84FF")
+                bg_c = _qcolor(active_hex, int((115 if is_hov else 85) * alpha))
+                bd_c = _qcolor(active_hex, int(235 * alpha))
             elif is_hov:
                 bg_c = QColor(255, 255, 255, int(52 * alpha))
                 bd_c = QColor(255, 255, 255, int(135 * alpha))
@@ -1480,6 +1893,10 @@ class DynamicIslandWidget(QWidget):
             if key == "add":
                 painter.drawLine(QPointF(c.x() - 3.4, c.y()), QPointF(c.x() + 3.4, c.y()))
                 painter.drawLine(QPointF(c.x(), c.y() - 3.4), QPointF(c.x(), c.y() + 3.4))
+            elif key == "timer":
+                painter.drawEllipse(c, 3.8, 3.8)
+                painter.drawLine(c, QPointF(c.x(), c.y() - 2.3))
+                painter.drawLine(c, QPointF(c.x() + 1.8, c.y() + 0.8))
             elif key == "pin":
                 # Minimal pin/lock dot-and-ring glyph
                 painter.drawEllipse(c, 3.0, 3.0)
@@ -1498,16 +1915,27 @@ class DynamicIslandWidget(QWidget):
 
         right_start = btn_x + btn_sz - 4.0
 
-        # ── Header Center: Creative Solar Liquid Brightness Capsule ──
-        if app_cfg.get("show_brightness", True) and self._brightness is not None:
+        # ── Header Center: Creative Solar Liquid Brightness / Volume Capsule ──
+        if self._active_capsule_mode() is not None:
             self._paint_brightness_capsule(
                 painter, left_end + 10.0, right_start - 10.0, header_y, alpha, font_family, text_col
             )
         else:
             self._bright_capsule_rect = QRectF()
+            self._capsule_mode_rect = QRectF()
             self._bright_track_rect = QRectF()
             self._bright_down_rect = QRectF()
             self._bright_up_rect = QRectF()
+
+        # ── Optional Live Media / Timer Activity Strip ──
+        self._media_rects = {}
+        self._timer_rects = {}
+        if self._activity_bar_active():
+            act_rect = QRectF(pill.left() + pad_x, header_y + 30.0, pill.width() - pad_x * 2, 28.0)
+            self._paint_activity_bar(painter, act_rect, alpha, font_family, text_col, muted_col)
+            row_top = header_y + 64.0
+        else:
+            row_top = header_y + 34.0
 
         # ── Tabs Row ──
         tabs = self.config.get("tabs", [])
@@ -1516,13 +1944,12 @@ class DynamicIslandWidget(QWidget):
             painter.setFont(QFont(font_family, 10))
             painter.setPen(muted_col)
             painter.drawText(
-                QRectF(pill.left() + pad_x, header_y + 38.0, pill.width() - pad_x * 2, 54.0),
+                QRectF(pill.left() + pad_x, row_top + 4.0, pill.width() - pad_x * 2, 54.0),
                 Qt.AlignmentFlag.AlignCenter,
                 "No tabs yet — click + to add Chrome, ChatGPT, or any app",
             )
             return
 
-        row_top = header_y + 34.0
         row_h = max(56.0, pill.bottom() - row_top - 12.0)
         avail_w = pill.width() - pad_x * 2
         gap = 8.0
@@ -1619,7 +2046,7 @@ class DynamicIslandWidget(QWidget):
             else:
                 painter.setBrush(tile_bg)
                 painter.setPen(QPen(tile_border, 0.75 + 0.35 * mag_t))
-            painter.drawRoundedRect(draw_rect, 14.0, 14.0)
+            painter.drawRoundedRect(draw_rect, 15.0, 15.0)
 
             # macOS Dock icon magnification & upward lift
             badge_size = base_badge * scale
@@ -1734,6 +2161,139 @@ class DynamicIslandWidget(QWidget):
                     shadow_alpha=80,
                 )
 
+    def _paint_activity_bar(
+        self,
+        painter: QPainter,
+        rect: QRectF,
+        alpha: float,
+        font_family: str,
+        text_col: QColor,
+        muted_col: QColor,
+    ) -> None:
+        """Render Now Playing media controls and/or active Countdown Timer chip."""
+        show_media = bool(self.config["appearance"].get("show_media", True))
+        media_on = show_media and self._media.has_session
+        timer_on = self._timer_remaining_sec > 0 or self._timer_done_flash
+
+        painter.setPen(QPen(QColor(255, 255, 255, int(48 * alpha)), 0.8))
+        painter.setBrush(QColor(255, 255, 255, int(22 * alpha)))
+        painter.drawRoundedRect(rect, 11.0, 11.0)
+
+        right_lim = rect.right() - 6.0
+
+        if timer_on:
+            t_txt = "Done!" if self._timer_done_flash else self._format_timer(self._timer_remaining_sec)
+            t_col = QColor("#30D158" if self._timer_done_flash else "#FFD60A")
+            t_col.setAlpha(int(245 * alpha))
+
+            stop_rect = QRectF(right_lim - 18.0, rect.center().y() - 9.0, 18.0, 18.0)
+            self._timer_rects["stop"] = stop_rect
+            s_hov = self._hovered_timer_btn == "stop"
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(255, 255, 255, int((52 if s_hov else 24) * alpha)))
+            painter.drawEllipse(stop_rect)
+            sc = stop_rect.center()
+            painter.setPen(QPen(QColor(255, 255, 255, int(220 * alpha)), 1.3, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            painter.drawLine(QPointF(sc.x() - 2.6, sc.y() - 2.6), QPointF(sc.x() + 2.6, sc.y() + 2.6))
+            painter.drawLine(QPointF(sc.x() + 2.6, sc.y() - 2.6), QPointF(sc.x() - 2.6, sc.y() + 2.6))
+
+            right_lim = stop_rect.left() - 4.0
+            if not self._timer_done_flash:
+                tog_rect = QRectF(right_lim - 18.0, rect.center().y() - 9.0, 18.0, 18.0)
+                self._timer_rects["toggle"] = tog_rect
+                t_hov = self._hovered_timer_btn == "toggle"
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QColor(255, 255, 255, int((52 if t_hov else 24) * alpha)))
+                painter.drawEllipse(tog_rect)
+                tc = tog_rect.center()
+                painter.setBrush(QColor(255, 255, 255, int(230 * alpha)))
+                if self._timer_running:
+                    painter.drawRect(QRectF(tc.x() - 2.6, tc.y() - 3.0, 1.8, 6.0))
+                    painter.drawRect(QRectF(tc.x() + 0.8, tc.y() - 3.0, 1.8, 6.0))
+                else:
+                    tri = QPolygonF([QPointF(tc.x() - 2.0, tc.y() - 3.2), QPointF(tc.x() + 3.2, tc.y()), QPointF(tc.x() - 2.0, tc.y() + 3.2)])
+                    painter.drawPolygon(tri)
+                right_lim = tog_rect.left() - 6.0
+
+            t_font = QFont(font_family, 9, QFont.Weight.Bold)
+            painter.setFont(t_font)
+            tw = max(42.0, QFontMetrics(t_font).horizontalAdvance(t_txt) + 10.0)
+            t_rect = QRectF(right_lim - tw, rect.top(), tw, rect.height())
+            self._draw_crisp_text(painter, t_rect, Qt.AlignmentFlag.AlignCenter, t_txt, t_col)
+            right_lim = t_rect.left() - 8.0
+
+            if not media_on:
+                lbl_font = QFont(font_family, 9, QFont.Weight.Medium)
+                painter.setFont(lbl_font)
+                self._draw_crisp_text(
+                    painter,
+                    QRectF(rect.left() + 10.0, rect.top(), max(40.0, right_lim - rect.left() - 10.0), rect.height()),
+                    Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                    f"⏱  {self._timer_label}",
+                    text_col,
+                )
+                return
+
+        if media_on:
+            # Transport buttons on right of media strip
+            btn_s = 20.0
+            for mkey in ("next", "play", "prev"):
+                mrect = QRectF(right_lim - btn_s, rect.center().y() - btn_s / 2.0, btn_s, btn_s)
+                self._media_rects[mkey] = mrect
+                mhov = self._hovered_media_btn == mkey
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QColor(255, 255, 255, int((58 if mhov else 22) * alpha)))
+                painter.drawEllipse(mrect)
+                mc = mrect.center()
+                painter.setBrush(QColor(255, 255, 255, int((250 if mhov else 210) * alpha)))
+                if mkey == "play":
+                    if self._media.is_playing:
+                        painter.drawRect(QRectF(mc.x() - 2.8, mc.y() - 3.4, 2.0, 6.8))
+                        painter.drawRect(QRectF(mc.x() + 0.8, mc.y() - 3.4, 2.0, 6.8))
+                    else:
+                        painter.drawPolygon(QPolygonF([QPointF(mc.x() - 2.2, mc.y() - 3.6), QPointF(mc.x() + 3.6, mc.y()), QPointF(mc.x() - 2.2, mc.y() + 3.6)]))
+                elif mkey == "next":
+                    painter.drawPolygon(QPolygonF([QPointF(mc.x() - 3.2, mc.y() - 3.0), QPointF(mc.x() + 1.4, mc.y()), QPointF(mc.x() - 3.2, mc.y() + 3.0)]))
+                    painter.drawRect(QRectF(mc.x() + 1.8, mc.y() - 3.0, 1.4, 6.0))
+                elif mkey == "prev":
+                    painter.drawPolygon(QPolygonF([QPointF(mc.x() + 3.2, mc.y() - 3.0), QPointF(mc.x() - 1.4, mc.y()), QPointF(mc.x() + 3.2, mc.y() + 3.0)]))
+                    painter.drawRect(QRectF(mc.x() - 3.2, mc.y() - 3.0, 1.4, 6.0))
+                right_lim = mrect.left() - 3.0
+
+            # Album art or music badge on left
+            art_rect = QRectF(rect.left() + 5.0, rect.center().y() - 10.0, 20.0, 20.0)
+            if self._media.artwork is not None and not self._media.artwork.isNull():
+                art_path = QPainterPath()
+                art_path.addRoundedRect(art_rect, 5.0, 5.0)
+                painter.save()
+                painter.setOpacity(alpha)
+                painter.setClipPath(art_path)
+                painter.drawPixmap(art_rect, self._media.artwork, QRectF(self._media.artwork.rect()))
+                painter.restore()
+            else:
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QColor(255, 255, 255, int(35 * alpha)))
+                painter.drawRoundedRect(art_rect, 5.0, 5.0)
+                painter.setFont(QFont("Segoe UI Emoji", 9))
+                painter.setPen(text_col)
+                painter.drawText(art_rect, Qt.AlignmentFlag.AlignCenter, "♪")
+
+            txt_x = art_rect.right() + 7.0
+            txt_w = max(40.0, right_lim - txt_x - 4.0)
+            track_str = self._media.title or "Playing Media"
+            if self._media.artist:
+                track_str = f"{track_str}  •  {self._media.artist}"
+            m_font = QFont(font_family, 9, QFont.Weight.DemiBold)
+            painter.setFont(m_font)
+            elided = QFontMetrics(m_font).elidedText(track_str, Qt.TextElideMode.ElideRight, int(txt_w))
+            self._draw_crisp_text(
+                painter,
+                QRectF(txt_x, rect.top(), txt_w, rect.height()),
+                Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                elided,
+                text_col if self._media.is_playing else muted_col,
+            )
+
     def _paint_brightness_capsule(
         self,
         painter: QPainter,
@@ -1744,19 +2304,22 @@ class DynamicIslandWidget(QWidget):
         font_family: str,
         text_col: QColor,
     ) -> None:
-        """Draw monochrome Liquid Glass Vernier tick-wave brightness instrument."""
+        """Draw monochrome Liquid Glass Vernier tick-wave Brightness / Volume instrument."""
         avail = right_lim - left_lim
-        if avail < 115.0 or self._brightness is None:
+        mode = self._active_capsule_mode()
+        val = self._get_capsule_value()
+        if avail < 125.0 or mode is None or val is None:
             self._bright_capsule_rect = QRectF()
+            self._capsule_mode_rect = QRectF()
             self._bright_track_rect = QRectF()
             self._bright_down_rect = QRectF()
             self._bright_up_rect = QRectF()
             return
 
         active = self._brightness_dragging or bool(self._brightness_hover)
-        pct = max(0.0, min(1.0, self._brightness / 100.0))
+        pct = max(0.0, min(1.0, val / 100.0))
 
-        cap_w = min(224.0, avail)
+        cap_w = min(236.0, avail)
         cap_h = 26.0 if active else 24.0
         cap_x = left_lim + (avail - cap_w) / 2.0
         cap_y = header_y + (24.0 - cap_h) / 2.0
@@ -1777,8 +2340,51 @@ class DynamicIslandWidget(QWidget):
         painter.setPen(QPen(rim, 1.0 if active else 0.85))
         painter.drawRoundedRect(cap_rect, cap_h / 2.0, cap_h / 2.0)
 
-        btn_w = 20.0
-        down_rect = QRectF(cap_rect.left() + 3.0, cap_rect.top() + 2.0, btn_w, cap_h - 4.0)
+        # Left mode toggle icon (Sun = Brightness, Speaker = Volume)
+        mode_rect = QRectF(cap_rect.left() + 3.0, cap_rect.top() + 2.0, 20.0, cap_h - 4.0)
+        self._capsule_mode_rect = mode_rect
+        mode_hov = self._brightness_hover == "mode"
+        if mode_hov:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(255, 255, 255, int(45 * alpha)))
+            painter.drawEllipse(mode_rect.adjusted(1.5, 1.5, -1.5, -1.5))
+        mc = mode_rect.center()
+        painter.setPen(
+            QPen(
+                _qcolor("#FFFFFF", int((245 if mode_hov else 190) * alpha)),
+                1.25,
+                Qt.PenStyle.SolidLine,
+                Qt.PenCapStyle.RoundCap,
+            )
+        )
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        if mode == "brightness":
+            painter.drawEllipse(mc, 2.5, 2.5)
+            for a in range(0, 360, 60):
+                rad = math.radians(a)
+                painter.drawLine(
+                    QPointF(mc.x() + math.cos(rad) * 4.0, mc.y() + math.sin(rad) * 4.0),
+                    QPointF(mc.x() + math.cos(rad) * 5.2, mc.y() + math.sin(rad) * 5.2),
+                )
+        else:
+            # Speaker glyph
+            spk = QPolygonF([
+                QPointF(mc.x() - 4.2, mc.y() - 1.8),
+                QPointF(mc.x() - 2.2, mc.y() - 1.8),
+                QPointF(mc.x() + 0.5, mc.y() - 3.8),
+                QPointF(mc.x() + 0.5, mc.y() + 3.8),
+                QPointF(mc.x() - 2.2, mc.y() + 1.8),
+                QPointF(mc.x() - 4.2, mc.y() + 1.8),
+            ])
+            painter.drawPolygon(spk)
+            if not self._volume_muted and val > 0:
+                painter.drawArc(QRectF(mc.x() - 1.0, mc.y() - 3.2, 5.2, 6.4), -45 * 16, 90 * 16)
+            else:
+                painter.drawLine(QPointF(mc.x() + 2.0, mc.y() - 2.2), QPointF(mc.x() + 4.8, mc.y() + 2.2))
+                painter.drawLine(QPointF(mc.x() + 4.8, mc.y() - 2.2), QPointF(mc.x() + 2.0, mc.y() + 2.2))
+
+        btn_w = 18.0
+        down_rect = QRectF(mode_rect.right() + 1.0, cap_rect.top() + 2.0, btn_w, cap_h - 4.0)
         up_rect = QRectF(cap_rect.right() - btn_w - 3.0, cap_rect.top() + 2.0, btn_w, cap_h - 4.0)
         self._bright_down_rect = down_rect
         self._bright_up_rect = up_rect
@@ -1798,7 +2404,7 @@ class DynamicIslandWidget(QWidget):
                 Qt.PenCapStyle.RoundCap,
             )
         )
-        painter.drawLine(QPointF(dc.x() - 3.5, dc.y()), QPointF(dc.x() + 3.5, dc.y()))
+        painter.drawLine(QPointF(dc.x() - 3.2, dc.y()), QPointF(dc.x() + 3.2, dc.y()))
 
         # Minimal monochrome hairline '+' stepper
         up_hov = self._brightness_hover == "up"
@@ -1815,15 +2421,15 @@ class DynamicIslandWidget(QWidget):
                 Qt.PenCapStyle.RoundCap,
             )
         )
-        painter.drawLine(QPointF(uc.x() - 3.5, uc.y()), QPointF(uc.x() + 3.5, uc.y()))
-        painter.drawLine(QPointF(uc.x(), uc.y() - 3.5), QPointF(uc.x(), uc.y() + 3.5))
+        painter.drawLine(QPointF(uc.x() - 3.2, uc.y()), QPointF(uc.x() + 3.2, uc.y()))
+        painter.drawLine(QPointF(uc.x(), uc.y() - 3.2), QPointF(uc.x(), uc.y() + 3.2))
 
         # Monochrome percentage readout badge on right inside capsule
-        pct_txt = f"{self._brightness}%"
+        pct_txt = "Mute" if (mode == "volume" and self._volume_muted) else f"{val}%"
         pct_font = QFont(font_family, 8, QFont.Weight.DemiBold)
         painter.setFont(pct_font)
         pct_w = max(26.0, QFontMetrics(pct_font).horizontalAdvance("100%") + 4.0)
-        pct_rect = QRectF(up_rect.left() - pct_w - 3.0, cap_rect.top(), pct_w, cap_h)
+        pct_rect = QRectF(up_rect.left() - pct_w - 2.0, cap_rect.top(), pct_w, cap_h)
         self._draw_crisp_text(
             painter,
             pct_rect,

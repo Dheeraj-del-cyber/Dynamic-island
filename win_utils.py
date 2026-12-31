@@ -481,6 +481,171 @@ class BrightnessController:
             pythoncom.CoUninitialize()
 
 
+def send_media_key(vk_code: int) -> None:
+    """Send a hardware media key event (Play/Pause, Next, Previous)."""
+    if sys.platform != "win32":
+        return
+    user32 = ctypes.windll.user32
+    KEYEVENTF_KEYUP = 0x0002
+    user32.keybd_event(vk_code, 0, 0, 0)
+    user32.keybd_event(vk_code, 0, KEYEVENTF_KEYUP, 0)
+
+
+class _GUID(ctypes.Structure):
+    _fields_ = [
+        ("Data1", wintypes.DWORD),
+        ("Data2", wintypes.WORD),
+        ("Data3", wintypes.WORD),
+        ("Data4", ctypes.c_ubyte * 8),
+    ]
+
+    @classmethod
+    def from_str(cls, guid_str: str) -> "_GUID":
+        import uuid as _uuid
+
+        u = _uuid.UUID(guid_str)
+        b = u.bytes_le
+        g = cls()
+        ctypes.memmove(ctypes.byref(g), b, 16)
+        return g
+
+
+class VolumeController:
+    """Zero-dependency Windows Core Audio master volume & mute controller via ctypes COM."""
+
+    _CLSID_MMDeviceEnumerator = "{BCDE0395-E52F-467C-8E3D-C4579291692E}"
+    _IID_IMMDeviceEnumerator = "{A95664D2-9614-4F35-A746-DE8DB63617E6}"
+    _IID_IAudioEndpointVolume = "{5CDF2C82-841E-4546-9722-0CF74078229A}"
+    _CLSCTX_ALL = 23
+
+    def __init__(self) -> None:
+        self._ep_vol: ctypes.c_void_p | None = None
+        self._com_init = False
+
+    def _ensure_endpoint(self) -> ctypes.c_void_p | None:
+        if sys.platform != "win32":
+            return None
+        if self._ep_vol is not None:
+            return self._ep_vol
+
+        ole32 = ctypes.windll.ole32
+        if not self._com_init:
+            ole32.CoInitializeEx(None, 0x2)  # COINIT_APARTMENTTHREADED
+            self._com_init = True
+
+        clsid_enum = _GUID.from_str(self._CLSID_MMDeviceEnumerator)
+        iid_enum = _GUID.from_str(self._IID_IMMDeviceEnumerator)
+        iid_vol = _GUID.from_str(self._IID_IAudioEndpointVolume)
+
+        enum_ptr = ctypes.c_void_p()
+        hr = ole32.CoCreateInstance(
+            ctypes.byref(clsid_enum),
+            None,
+            self._CLSCTX_ALL,
+            ctypes.byref(iid_enum),
+            ctypes.byref(enum_ptr),
+        )
+        if hr != 0 or not enum_ptr.value:
+            return None
+
+        try:
+            # IMMDeviceEnumerator::GetDefaultAudioEndpoint (vtable index 4)
+            vtable_enum = ctypes.cast(enum_ptr, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+            get_default = ctypes.WINFUNCTYPE(
+                ctypes.c_long, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)
+            )(vtable_enum[4])
+            dev_ptr = ctypes.c_void_p()
+            hr = get_default(enum_ptr, 0, 1, ctypes.byref(dev_ptr))  # eRender=0, eMultimedia=1
+            if hr != 0 or not dev_ptr.value:
+                return None
+
+            try:
+                # IMMDevice::Activate (vtable index 3)
+                vtable_dev = ctypes.cast(dev_ptr, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+                activate = ctypes.WINFUNCTYPE(
+                    ctypes.c_long,
+                    ctypes.c_void_p,
+                    ctypes.POINTER(_GUID),
+                    wintypes.DWORD,
+                    ctypes.c_void_p,
+                    ctypes.POINTER(ctypes.c_void_p),
+                )(vtable_dev[3])
+                ep_ptr = ctypes.c_void_p()
+                hr = activate(dev_ptr, ctypes.byref(iid_vol), self._CLSCTX_ALL, None, ctypes.byref(ep_ptr))
+                if hr == 0 and ep_ptr.value:
+                    self._ep_vol = ep_ptr
+                    return self._ep_vol
+            finally:
+                # Release IMMDevice (vtable index 2)
+                vtable_dev = ctypes.cast(dev_ptr, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+                ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)(vtable_dev[2])(dev_ptr)
+        finally:
+            # Release IMMDeviceEnumerator (vtable index 2)
+            vtable_enum = ctypes.cast(enum_ptr, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+            ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)(vtable_enum[2])(enum_ptr)
+
+        return None
+
+    def get_volume(self) -> tuple[int | None, bool]:
+        """Return (volume_percent 0-100, is_muted)."""
+        ep = self._ensure_endpoint()
+        if not ep:
+            return None, False
+        try:
+            vt = ctypes.cast(ep, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+            get_scalar = ctypes.WINFUNCTYPE(
+                ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_float)
+            )(vt[9])
+            get_mute = ctypes.WINFUNCTYPE(
+                ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(wintypes.BOOL)
+            )(vt[15])
+            level = ctypes.c_float()
+            muted = wintypes.BOOL()
+            if get_scalar(ep, ctypes.byref(level)) == 0:
+                get_mute(ep, ctypes.byref(muted))
+                return max(0, min(100, int(round(level.value * 100.0)))), bool(muted.value)
+        except Exception:
+            self._ep_vol = None
+        return None, False
+
+    def set_volume(self, level: int) -> None:
+        """Set master volume (0-100) and unmute if raising above 0."""
+        ep = self._ensure_endpoint()
+        if not ep:
+            return
+        clamped = max(0, min(100, int(level)))
+        try:
+            vt = ctypes.cast(ep, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+            set_scalar = ctypes.WINFUNCTYPE(
+                ctypes.c_long, ctypes.c_void_p, ctypes.c_float, ctypes.c_void_p
+            )(vt[7])
+            set_scalar(ep, ctypes.c_float(clamped / 100.0), None)
+            if clamped > 0:
+                set_mute = ctypes.WINFUNCTYPE(
+                    ctypes.c_long, ctypes.c_void_p, wintypes.BOOL, ctypes.c_void_p
+                )(vt[14])
+                set_mute(ep, False, None)
+        except Exception:
+            self._ep_vol = None
+
+    def toggle_mute(self) -> bool:
+        """Toggle master mute and return new mute state."""
+        ep = self._ensure_endpoint()
+        if not ep:
+            return False
+        _, is_muted = self.get_volume()
+        new_mute = not is_muted
+        try:
+            vt = ctypes.cast(ep, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+            set_mute = ctypes.WINFUNCTYPE(
+                ctypes.c_long, ctypes.c_void_p, wintypes.BOOL, ctypes.c_void_p
+            )(vt[14])
+            set_mute(ep, new_mute, None)
+        except Exception:
+            self._ep_vol = None
+        return new_mute
+
+
 def is_startup_enabled() -> bool:
     """Check if Dynamic Island is registered in Windows Startup."""
     if sys.platform != "win32":
