@@ -202,6 +202,15 @@ class DynamicIslandWidget(QWidget):
         self._anim.valueChanged.connect(self._on_anim_value)
         self._anim.finished.connect(self._on_anim_finished)
 
+        # 120Hz ProMotion physical spring state
+        self._spring_target: float = 0.0
+        self._spring_vel: float = 0.0
+        self._spring_last_ts: float = 0.0
+        self._spring_timer = QTimer(self)
+        self._spring_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._spring_timer.setInterval(8)
+        self._spring_timer.timeout.connect(self._tick_spring)
+
         self._hover_timer = QTimer(self)
         self._hover_timer.setSingleShot(True)
         self._hover_timer.timeout.connect(self.expand)
@@ -223,7 +232,8 @@ class DynamicIslandWidget(QWidget):
         self._flash_timer.timeout.connect(self._clear_flash)
 
         self._dock_timer = QTimer(self)
-        self._dock_timer.setInterval(16)
+        self._dock_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._dock_timer.setInterval(8)
         self._dock_timer.timeout.connect(self._tick_dock_magnification)
 
         self._wave_timer = QTimer(self)
@@ -348,10 +358,13 @@ class DynamicIslandWidget(QWidget):
         base_eh = float(self.config["appearance"]["expanded_height"])
         return base_eh + (34.0 if self._activity_bar_active() else 0.0)
 
+    def _is_animating(self) -> bool:
+        return self._spring_timer.isActive() or self._anim.state() == QVariantAnimation.State.Running
+
     def _reposition_window(self, expanded_mode: bool | None = None) -> None:
         app_cfg = self.config["appearance"]
         if expanded_mode is None:
-            expanded_mode = self._is_expanded or self._anim.state() == QVariantAnimation.State.Running
+            expanded_mode = self._is_expanded or self._is_animating()
         self._expanded_bounds_active = expanded_mode
 
         cw = int(app_cfg["collapsed_width"])
@@ -396,7 +409,7 @@ class DynamicIslandWidget(QWidget):
     def _clock_needed(self) -> bool:
         if self._manually_hidden or self._hidden_by_fullscreen:
             return False
-        if self._is_expanded or self._anim.state() == QVariantAnimation.State.Running:
+        if self._is_expanded or self._is_animating():
             return True
         return float(self.config["appearance"].get("collapsed_height", 6)) >= 18.0
 
@@ -477,7 +490,7 @@ class DynamicIslandWidget(QWidget):
             if v is not None:
                 self._volume, self._volume_muted = v, m
             self._volume_read_at = time.monotonic()
-        if self._is_expanded and self._anim.state() != QVariantAnimation.State.Running:
+        if self._is_expanded and not self._is_animating():
             return
         self._is_expanded = True
         self._refresh_clock_and_battery()
@@ -636,7 +649,7 @@ class DynamicIslandWidget(QWidget):
         was_kb = self._keyboard_mode
         prev_fg = self._prev_fg_hwnd
         self._exit_keyboard_mode()
-        if not self._is_expanded and self._anim.state() != QVariantAnimation.State.Running:
+        if not self._is_expanded and not self._is_animating():
             return
         self._is_expanded = False
         self._hovered_tab_idx = -1
@@ -752,30 +765,58 @@ class DynamicIslandWidget(QWidget):
 
     def _start_animation(self, target: float, expanding: bool) -> None:
         beh = self.config["behavior"]
-        duration = max(100, int(beh.get("animation_duration_ms", 240)))
+        duration = max(100, int(beh.get("animation_duration_ms", 280)))
         style = beh.get("animation_style", "spring")
 
         if not self._expanded_bounds_active:
             self._reposition_window(expanded_mode=True)
 
         self._anim.stop()
+
+        if style == "spring":
+            self._spring_target = float(target)
+            self._spring_last_ts = time.monotonic()
+            if not self._spring_timer.isActive():
+                self._spring_timer.start()
+            return
+
+        self._spring_timer.stop()
+        self._spring_vel = 0.0
         self._anim.setDuration(duration if expanding else int(duration * 0.8))
         self._anim.setStartValue(self._progress)
         self._anim.setEndValue(target)
 
-        if style == "spring":
-            if expanding:
-                curve = QEasingCurve(QEasingCurve.Type.OutBack)
-                curve.setOvershoot(0.42)
-            else:
-                curve = QEasingCurve(QEasingCurve.Type.OutCubic)
-        elif style == "snappy":
+        if style == "snappy":
             curve = QEasingCurve(QEasingCurve.Type.OutExpo)
         else:
             curve = QEasingCurve(QEasingCurve.Type.InOutCubic)
 
         self._anim.setEasingCurve(curve)
         self._anim.start()
+
+    def _tick_spring(self) -> None:
+        now = time.monotonic()
+        dt = max(0.002, min(0.032, now - self._spring_last_ts))
+        self._spring_last_ts = now
+
+        duration_s = max(0.12, int(self.config["behavior"].get("animation_duration_ms", 280)) / 1000.0)
+        w0 = 6.2 / duration_s
+        zeta = 0.72 if self._spring_target > 0.5 else 0.94
+
+        sub_dt = dt * 0.5
+        for _ in range(2):
+            accel = -(w0 * w0) * (self._progress - self._spring_target) - (2.0 * zeta * w0) * self._spring_vel
+            self._spring_vel += accel * sub_dt
+            self._progress += self._spring_vel * sub_dt
+
+        if abs(self._progress - self._spring_target) < 0.0012 and abs(self._spring_vel) < 0.015:
+            self._spring_timer.stop()
+            self._spring_vel = 0.0
+            self._on_anim_finished()
+            return
+
+        self._sync_acrylic_blur()
+        self.update()
 
     def _on_anim_value(self, value: float) -> None:
         self._progress = float(value)
@@ -827,8 +868,8 @@ class DynamicIslandWidget(QWidget):
 
             cur = self._dock_scales[i]
             diff = target - cur
-            if abs(diff) > 0.003:
-                self._dock_scales[i] = cur + diff * 0.28
+            if abs(diff) > 0.0025:
+                self._dock_scales[i] = cur + diff * 0.22
                 changed = True
             else:
                 self._dock_scales[i] = target
@@ -1404,25 +1445,27 @@ class DynamicIslandWidget(QWidget):
         sp.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
         # 1. Subtle soft drop shadow (layered rounded paths; tight to avoid big hit area)
-        for i in range(3):
-            spread = (3 - i) * 1.6
-            shadow_alpha = int((14 + 16 * clamped_p) * ((i + 1) / 3.0))
-            s_rect = pill.adjusted(-spread * 0.5, spread * 0.35, spread * 0.5, spread)
+        for i in range(4):
+            spread = (4 - i) * 1.45
+            shadow_alpha = int((10 + 14 * clamped_p) * ((i + 1) / 4.0))
+            s_rect = pill.adjusted(-spread * 0.45, spread * 0.3, spread * 0.45, spread * 0.95)
             sp.setPen(Qt.PenStyle.NoPen)
             sp.setBrush(QColor(0, 0, 0, shadow_alpha))
             sp.drawRoundedRect(s_rect, radius + spread * 0.4, radius + spread * 0.4)
 
-        # 2. Pill background + Prism / Liquid Glass optical layers
-        bg_color = _qcolor(app_cfg.get("bg_color", "#141824"), bg_opacity)
+        # 2. Pill background + Prism / Liquid Glass / OLED Titanium optical layers
+        bg_color = _qcolor(app_cfg.get("bg_color", "#050508"), bg_opacity)
+        is_oled = bg_color.lightness() < 28
         sp.fillPath(pill_path, bg_color)
 
         if prism or liquid:
             top_lens = QLinearGradient(pill.topLeft(), pill.bottomLeft())
-            top_lens.setColorAt(0.0, QColor(255, 255, 255, int(82 + 16 * clamped_p)))
-            top_lens.setColorAt(0.24, QColor(240, 248, 255, 30))
-            top_lens.setColorAt(0.58, QColor(255, 255, 255, 5))
-            top_lens.setColorAt(0.84, QColor(255, 255, 255, 10))
-            top_lens.setColorAt(1.0, QColor(235, 245, 255, int(42 + 10 * clamped_p)))
+            top_alpha = int((52 if is_oled else 82) + 14 * clamped_p)
+            top_lens.setColorAt(0.0, QColor(255, 255, 255, top_alpha))
+            top_lens.setColorAt(0.22, QColor(240, 248, 255, 16 if is_oled else 30))
+            top_lens.setColorAt(0.58, QColor(255, 255, 255, 2 if is_oled else 5))
+            top_lens.setColorAt(0.84, QColor(255, 255, 255, 5 if is_oled else 10))
+            top_lens.setColorAt(1.0, QColor(235, 245, 255, int((24 if is_oled else 42) + 8 * clamped_p)))
             sp.fillPath(pill_path, top_lens)
 
             if prism and pill.height() >= 14.0:
@@ -2003,7 +2046,7 @@ class DynamicIslandWidget(QWidget):
             else:
                 painter.setBrush(tile_bg)
                 painter.setPen(QPen(tile_border, 0.75 + 0.35 * mag_t))
-            painter.drawRoundedRect(draw_rect, 14.0, 14.0)
+            painter.drawRoundedRect(draw_rect, 15.0, 15.0)
 
             # macOS Dock icon magnification & upward lift
             badge_size = base_badge * scale
