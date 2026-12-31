@@ -70,7 +70,7 @@
       "icon": "◈",
       "color": "#4F8EF7",
       "action_type": "app",
-      "target": "C:\\Users\\Dheeraj\\AppData\\Local\\Programs\\Antigravity IDE\\Antigravity IDE.exe"
+      "target": "%LOCALAPPDATA%\\Programs\\Antigravity IDE\\Antigravity IDE.exe"
     },
     {
       "id": "google",

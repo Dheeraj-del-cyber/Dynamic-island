@@ -5,9 +5,12 @@ from __future__ import annotations
 from ctypes import wintypes
 from datetime import datetime
 import math
+from pathlib import Path
 import sys
 import time
 from typing import Any, Callable
+import urllib.parse
+import uuid
 
 from PyQt6.QtCore import (
     QEasingCurve,
@@ -21,6 +24,8 @@ from PyQt6.QtCore import (
 from PyQt6.QtGui import (
     QColor,
     QCursor,
+    QDragEnterEvent,
+    QDropEvent,
     QFocusEvent,
     QFont,
     QFontMetrics,
@@ -41,6 +46,7 @@ from icon_loader import IconLoader
 from win_utils import (
     BrightnessController,
     ForegroundEventHook,
+    apply_acrylic_blur,
     apply_overlay_exstyle,
     get_battery_status,
     get_foreground_hwnd,
@@ -78,6 +84,7 @@ class DynamicIslandWidget(QWidget):
     edit_tab_requested = pyqtSignal(int)
     remove_tab_requested = pyqtSignal(int)
     quit_requested = pyqtSignal()
+    hotkey_status_changed = pyqtSignal(str, object)
 
     def __init__(
         self,
@@ -92,6 +99,7 @@ class DynamicIslandWidget(QWidget):
         self._progress: float = 0.0  # 0.0 = collapsed, 1.0 = expanded
         self._is_expanded: bool = False
         self._is_pinned: bool = False
+        self._menu_open: bool = False
         self._hidden_by_fullscreen: bool = False
         self._manually_hidden: bool = False
         self._hovered_tab_idx: int = -1
@@ -112,6 +120,13 @@ class DynamicIslandWidget(QWidget):
         self._dock_mouse_x: float | None = None
         self._dock_scales: list[float] = []
         self._glass_cursor: QPointF | None = None
+
+        # Drag-to-reorder & Acrylic state
+        self._drag_tab_idx: int = -1
+        self._drag_start_pos: QPointF | None = None
+        self._dragging_tab: bool = False
+        self._drag_reordered: bool = False
+        self._last_acrylic_state: tuple[bool, int, int, int, int, int, int] | None = None
 
         # Keyboard-launch mode (triggered via global hotkey, e.g. Ctrl+Space)
         self._keyboard_mode: bool = False
@@ -154,6 +169,7 @@ class DynamicIslandWidget(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setMouseTracking(True)
+        self.setAcceptDrops(True)
 
     def _setup_animations_and_timers(self) -> None:
         self._anim = QVariantAnimation(self)
@@ -189,6 +205,7 @@ class DynamicIslandWidget(QWidget):
         hwnd = int(self.winId())
         apply_overlay_exstyle(hwnd)
         self._sync_hotkey()
+        self._sync_acrylic_blur()
         self.update()
 
     def closeEvent(self, event) -> None:  # noqa: N802
@@ -203,6 +220,40 @@ class DynamicIslandWidget(QWidget):
             return
         preferred = self.config["behavior"].get("hotkey", "Ctrl+Space")
         self.active_hotkey = register_global_hotkey(int(self.winId()), HOTKEY_ID, preferred)
+        self.hotkey_status_changed.emit(preferred, self.active_hotkey)
+
+    def _sync_acrylic_blur(self) -> None:
+        if not self.winId():
+            return
+        hwnd = int(self.winId())
+        app_cfg = self.config["appearance"]
+        frosted = bool(app_cfg.get("frosted_glass", False))
+        pill = self._pill_rect(self._progress)
+        if frosted and self.isVisible() and pill.height() >= 10.0:
+            dpr = self.devicePixelRatioF()
+            clamped_p = max(0.0, min(1.0, self._progress))
+            rc = float(app_cfg.get("corner_radius_collapsed", 17))
+            re = float(app_cfg.get("corner_radius_expanded", 26))
+            radius = min(pill.height() / 2.0, _lerp(rc, re, clamped_p))
+            l = int(round(pill.left() * dpr))
+            t = int(round(pill.top() * dpr))
+            r = int(round(pill.right() * dpr))
+            b = int(round(pill.bottom() * dpr))
+            rad = int(round(radius * dpr))
+            bg_c = _qcolor(app_cfg.get("bg_color", "#141824"), int(app_cfg.get("bg_opacity", 165)))
+            tint_abgr = (
+                (min(180, bg_c.alpha()) << 24)
+                | (bg_c.blue() << 16)
+                | (bg_c.green() << 8)
+                | bg_c.red()
+            )
+            state = (True, l, t, r, b, rad, tint_abgr)
+            if state != self._last_acrylic_state:
+                apply_acrylic_blur(hwnd, True, (l, t, r, b), rad, tint_abgr)
+                self._last_acrylic_state = state
+        elif self._last_acrylic_state is not None:
+            apply_acrylic_blur(hwnd, False)
+            self._last_acrylic_state = None
 
     def apply_config(self, config: dict[str, Any]) -> None:
         """Apply updated configuration live without restarting."""
@@ -236,6 +287,7 @@ class DynamicIslandWidget(QWidget):
                     self.show()
 
         self.update()
+        self._sync_acrylic_blur()
 
     def _target_screen_geometry(self):
         screens = QApplication.screens()
@@ -272,6 +324,7 @@ class DynamicIslandWidget(QWidget):
         x = screen_geo.x() + (screen_geo.width() - win_w) // 2 + offset_x
         y = screen_geo.y() + top_margin - pad
         self.setGeometry(x, y, win_w, win_h)
+        self._sync_acrylic_blur()
 
     def _pill_rect(self, progress: float | None = None) -> QRectF:
         p = self._progress if progress is None else progress
@@ -534,6 +587,7 @@ class DynamicIslandWidget(QWidget):
 
     def _on_anim_value(self, value: float) -> None:
         self._progress = float(value)
+        self._sync_acrylic_blur()
         self.update()
 
     def _on_anim_finished(self) -> None:
@@ -542,10 +596,11 @@ class DynamicIslandWidget(QWidget):
             self._reposition_window(expanded_mode=False)
             if not self._clock_needed():
                 self._clock_timer.stop()
+        self._sync_acrylic_blur()
         self.update()
 
     def _maybe_collapse(self) -> None:
-        if self._is_pinned or self._brightness_dragging:
+        if self._is_pinned or self._brightness_dragging or self._menu_open:
             return
         local_pos = self.mapFromGlobal(QCursor.pos())
         if not self._pill_rect().adjusted(-6, -6, 6, 8).contains(QPointF(local_pos)):
@@ -623,6 +678,7 @@ class DynamicIslandWidget(QWidget):
             self.config["behavior"].get("expand_on_hover", True)
             and not self._is_pinned
             and not self._brightness_dragging
+            and not self._menu_open
         ):
             delay = int(self.config["behavior"].get("collapse_delay_ms", 160))
             self._collapse_timer.start(max(40, delay))
@@ -636,10 +692,34 @@ class DynamicIslandWidget(QWidget):
             self._set_brightness(self._brightness_from_x(pos.x()))
             return
 
+        if self._drag_tab_idx != -1 and self._drag_start_pos is not None:
+            if (
+                not self._dragging_tab
+                and (pos - self._drag_start_pos).manhattanLength() >= QApplication.startDragDistance()
+            ):
+                self._dragging_tab = True
+                self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            if self._dragging_tab:
+                tabs = self.config.get("tabs", [])
+                for idx, rect in enumerate(self._tab_rects):
+                    if rect.left() <= pos.x() <= rect.right() and idx != self._drag_tab_idx and idx < len(tabs):
+                        tabs.insert(idx, tabs.pop(self._drag_tab_idx))
+                        self._drag_tab_idx = idx
+                        self._hovered_tab_idx = idx
+                        self._drag_reordered = True
+                        self.update()
+                        break
+                return
+
         if self.config["behavior"].get("expand_on_hover", True):
             if pill.contains(pos):
                 self._trigger_hover_expand()
-            elif self._is_expanded and not self._is_pinned and not self._collapse_timer.isActive():
+            elif (
+                self._is_expanded
+                and not self._is_pinned
+                and not self._menu_open
+                and not self._collapse_timer.isActive()
+            ):
                 delay = int(self.config["behavior"].get("collapse_delay_ms", 160))
                 self._collapse_timer.start(max(40, delay))
 
@@ -762,17 +842,14 @@ class DynamicIslandWidget(QWidget):
                     self.open_settings_requested.emit()
                 return
 
-        # Check tab tiles
+        # Check tab tiles (start potential click or horizontal drag-to-reorder)
         tabs = self.config.get("tabs", [])
         for idx, rect in enumerate(self._tab_rects):
             if rect.contains(pos) and idx < len(tabs):
-                tab = tabs[idx]
-                self._flash_tab_idx = idx
-                self._flash_timer.start(180)
-                self.update()
-                launch_target(tab.get("action_type", "url"), tab.get("target", ""))
-                if not self._is_pinned:
-                    self._collapse_timer.start(260)
+                self._drag_tab_idx = idx
+                self._drag_start_pos = pos
+                self._dragging_tab = False
+                self._drag_reordered = False
                 return
 
         # Clicking empty area in header toggles collapse if not expand_on_hover
@@ -780,6 +857,23 @@ class DynamicIslandWidget(QWidget):
             self.collapse(force=True)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton and self._drag_tab_idx != -1:
+            idx = self._drag_tab_idx
+            was_dragging = self._dragging_tab
+            reordered = self._drag_reordered
+            self._drag_tab_idx = -1
+            self._drag_start_pos = None
+            self._dragging_tab = False
+            self._drag_reordered = False
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+            if was_dragging:
+                if reordered and self._on_config_changed is not None:
+                    self._on_config_changed(self.config)
+            else:
+                self._launch_tab_by_index(idx)
+            super().mouseReleaseEvent(event)
+            return
+
         if event.button() == Qt.MouseButton.LeftButton and self._brightness_dragging:
             self._brightness_dragging = False
             self.update()
@@ -813,6 +907,81 @@ class DynamicIslandWidget(QWidget):
             self.update()
             event.accept()
 
+    # ── Drag-and-Drop (External Apps/Links -> New Tab) ─────────────────────
+
+    @staticmethod
+    def _extract_dropped_tabs(event: QDragEnterEvent | QDropEvent) -> list[dict[str, Any]]:
+        mime = event.mimeData()
+        items: list[dict[str, Any]] = []
+        if mime.hasUrls():
+            for url in mime.urls():
+                if url.isLocalFile():
+                    local_path = url.toLocalFile()
+                    if not local_path:
+                        continue
+                    p = Path(local_path)
+                    items.append({
+                        "id": f"drop_{uuid.uuid4().hex[:6]}",
+                        "label": p.stem or p.name,
+                        "icon": "◈",
+                        "color": "#0A84FF",
+                        "action_type": "app",
+                        "target": local_path,
+                    })
+                elif url.scheme().lower() in {"http", "https"}:
+                    host = url.host().lower().removeprefix("www.")
+                    label = host.split(".")[0].capitalize() if host else "Link"
+                    items.append({
+                        "id": f"drop_{uuid.uuid4().hex[:6]}",
+                        "label": label,
+                        "icon": "🌐",
+                        "color": "#4285F4",
+                        "action_type": "chrome_url",
+                        "target": url.toString(),
+                    })
+        elif mime.hasText():
+            text = mime.text().strip()
+            if text.startswith(("http://", "https://")):
+                parsed = urllib.parse.urlparse(text)
+                host = parsed.netloc.lower().removeprefix("www.")
+                label = host.split(".")[0].capitalize() if host else "Link"
+                items.append({
+                    "id": f"drop_{uuid.uuid4().hex[:6]}",
+                    "label": label,
+                    "icon": "🌐",
+                    "color": "#4285F4",
+                    "action_type": "chrome_url",
+                    "target": text,
+                })
+        return items
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:  # noqa: N802
+        mime = event.mimeData()
+        has_valid = mime.hasUrls() or (
+            mime.hasText() and mime.text().strip().startswith(("http://", "https://"))
+        )
+        if has_valid:
+            event.acceptProposedAction()
+            if not self._is_expanded:
+                self.expand()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event) -> None:  # noqa: N802
+        event.acceptProposedAction()
+
+    def dropEvent(self, event: QDropEvent) -> None:  # noqa: N802
+        new_tabs = self._extract_dropped_tabs(event)
+        if not new_tabs:
+            event.ignore()
+            return
+        self.config.setdefault("tabs", []).extend(new_tabs)
+        if self._on_config_changed is not None:
+            self._on_config_changed(self.config)
+        else:
+            self.update()
+        event.acceptProposedAction()
+
     def _show_tab_context_menu(self, idx: int, global_pos) -> None:
         tabs = self.config.get("tabs", [])
         if not (0 <= idx < len(tabs)):
@@ -826,7 +995,13 @@ class DynamicIslandWidget(QWidget):
         menu.addSeparator()
         settings_act = menu.addAction("Customize Island...")
 
-        chosen = menu.exec(global_pos)
+        self._menu_open = True
+        self._collapse_timer.stop()
+        try:
+            chosen = menu.exec(global_pos)
+        finally:
+            self._menu_open = False
+
         if chosen == open_act:
             launch_target(tab.get("action_type", "url"), tab.get("target", ""))
         elif chosen == edit_act:
@@ -835,6 +1010,10 @@ class DynamicIslandWidget(QWidget):
             self.remove_tab_requested.emit(idx)
         elif chosen == settings_act:
             self.open_settings_requested.emit()
+
+        if self.config["behavior"].get("expand_on_hover", True) and not self._is_pinned:
+            delay = int(self.config["behavior"].get("collapse_delay_ms", 160))
+            self._collapse_timer.start(max(40, delay))
 
     def _show_island_context_menu(self, global_pos) -> None:
         menu = QMenu(self)
@@ -846,7 +1025,13 @@ class DynamicIslandWidget(QWidget):
         hide_act = menu.addAction("Hide Island")
         quit_act = menu.addAction("Quit")
 
-        chosen = menu.exec(global_pos)
+        self._menu_open = True
+        self._collapse_timer.stop()
+        try:
+            chosen = menu.exec(global_pos)
+        finally:
+            self._menu_open = False
+
         if chosen == pin_act:
             self._is_pinned = not self._is_pinned
             if self._is_pinned:
@@ -860,6 +1045,10 @@ class DynamicIslandWidget(QWidget):
             self.set_manually_hidden(True)
         elif chosen == quit_act:
             self.quit_requested.emit()
+
+        if self.config["behavior"].get("expand_on_hover", True) and not self._is_pinned:
+            delay = int(self.config["behavior"].get("collapse_delay_ms", 160))
+            self._collapse_timer.start(max(40, delay))
 
     @staticmethod
     def _menu_stylesheet() -> str:
@@ -1249,7 +1438,65 @@ class DynamicIslandWidget(QWidget):
                 bat_text,
                 muted_col,
             )
-            right_start = body_x - gap_icon - text_w - 6.0
+            right_start = body_x - gap_icon - text_w - 8.0
+
+        # ── Header: Compact Action Buttons (Settings, Add, Pin) ──
+        btn_sz = 18.0
+        btn_gap = 4.0
+        btn_y = header_y + (24.0 - btn_sz) / 2.0
+        btn_x = right_start - btn_sz
+        accent_col = _qcolor(app_cfg.get("accent_color", "#0A84FF"), int(235 * alpha))
+
+        for key in ("settings", "add", "pin"):
+            rect = QRectF(btn_x, btn_y, btn_sz, btn_sz)
+            self._action_rects[key] = rect
+            is_hov = self._hovered_action == key
+            is_active_pin = key == "pin" and self._is_pinned
+
+            if is_active_pin:
+                bg_c = _qcolor(app_cfg.get("accent_color", "#0A84FF"), int((115 if is_hov else 85) * alpha))
+                bd_c = accent_col
+            elif is_hov:
+                bg_c = QColor(255, 255, 255, int(52 * alpha))
+                bd_c = QColor(255, 255, 255, int(135 * alpha))
+            else:
+                bg_c = QColor(255, 255, 255, int(20 * alpha))
+                bd_c = QColor(255, 255, 255, int(50 * alpha))
+
+            painter.setBrush(bg_c)
+            painter.setPen(QPen(bd_c, 0.85))
+            painter.drawEllipse(rect)
+
+            c = rect.center()
+            icon_pen = QPen(
+                QColor(255, 255, 255, int((245 if (is_hov or is_active_pin) else 190) * alpha)),
+                1.35,
+                Qt.PenStyle.SolidLine,
+                Qt.PenCapStyle.RoundCap,
+            )
+            painter.setPen(icon_pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+
+            if key == "add":
+                painter.drawLine(QPointF(c.x() - 3.4, c.y()), QPointF(c.x() + 3.4, c.y()))
+                painter.drawLine(QPointF(c.x(), c.y() - 3.4), QPointF(c.x(), c.y() + 3.4))
+            elif key == "pin":
+                # Minimal pin/lock dot-and-ring glyph
+                painter.drawEllipse(c, 3.0, 3.0)
+                if is_active_pin:
+                    painter.setPen(Qt.PenStyle.NoPen)
+                    painter.setBrush(QColor(255, 255, 255, int(245 * alpha)))
+                    painter.drawEllipse(c, 1.4, 1.4)
+            elif key == "settings":
+                # Three horizontal micro-dots for studio/settings
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QColor(255, 255, 255, int((245 if is_hov else 190) * alpha)))
+                for dx in (-3.4, 0.0, 3.4):
+                    painter.drawEllipse(QPointF(c.x() + dx, c.y()), 1.05, 1.05)
+
+            btn_x -= btn_sz + btn_gap
+
+        right_start = btn_x + btn_sz - 4.0
 
         # ── Header Center: Creative Solar Liquid Brightness Capsule ──
         if app_cfg.get("show_brightness", True) and self._brightness is not None:
@@ -1449,6 +1696,43 @@ class DynamicIslandWidget(QWidget):
                 painter.drawText(key_rect, Qt.AlignmentFlag.AlignCenter, str(idx + 1))
 
         painter.restore()
+
+        # Overflow scroll affordance (subtle edge chevrons + bottom scroll indicator bar)
+        if self._max_scroll > 1.0:
+            ind_w = min(84.0, avail_w * 0.24)
+            ind_h = 3.0
+            ind_x = pill.center().x() - ind_w / 2.0
+            ind_y = pill.bottom() - 6.5
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(255, 255, 255, int(42 * alpha)))
+            painter.drawRoundedRect(QRectF(ind_x, ind_y, ind_w, ind_h), 1.5, 1.5)
+
+            ratio = max(0.18, min(0.85, avail_w / max(1.0, base_total_w)))
+            thumb_w = ind_w * ratio
+            scroll_t = max(0.0, min(1.0, self._scroll_offset / self._max_scroll))
+            thumb_x = ind_x + (ind_w - thumb_w) * scroll_t
+            painter.setBrush(QColor(255, 255, 255, int(190 * alpha)))
+            painter.drawRoundedRect(QRectF(thumb_x, ind_y, thumb_w, ind_h), 1.5, 1.5)
+
+            painter.setFont(QFont(font_family, 10, QFont.Weight.Bold))
+            if self._scroll_offset > 2.0:
+                self._draw_crisp_text(
+                    painter,
+                    QRectF(pill.left() + 4.0, row_top, 14.0, row_h),
+                    Qt.AlignmentFlag.AlignCenter,
+                    "‹",
+                    QColor(255, 255, 255, int(175 * alpha)),
+                    shadow_alpha=80,
+                )
+            if self._scroll_offset < self._max_scroll - 2.0:
+                self._draw_crisp_text(
+                    painter,
+                    QRectF(pill.right() - 18.0, row_top, 14.0, row_h),
+                    Qt.AlignmentFlag.AlignCenter,
+                    "›",
+                    QColor(255, 255, 255, int(175 * alpha)),
+                    shadow_alpha=80,
+                )
 
     def _paint_brightness_capsule(
         self,

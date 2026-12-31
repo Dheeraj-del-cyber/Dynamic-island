@@ -42,6 +42,7 @@ class DynamicIslandApp:
     def __init__(self) -> None:
         self.config = load_config()
         self._settings_dlg: object | None = None
+        self._last_hotkey_notice: tuple[str, str | None] | None = None
 
         self.island = DynamicIslandWidget(self.config, on_config_changed=self.apply_and_save)
         self.island.open_settings_requested.connect(self.open_settings)
@@ -49,6 +50,7 @@ class DynamicIslandApp:
         self.island.edit_tab_requested.connect(self.open_edit_tab)
         self.island.remove_tab_requested.connect(self.remove_tab)
         self.island.quit_requested.connect(self.quit)
+        self.island.hotkey_status_changed.connect(self._on_hotkey_status)
 
         self._setup_tray()
         want_startup = bool(self.config["behavior"].get("launch_at_startup", True))
@@ -129,6 +131,7 @@ class DynamicIslandApp:
             self.config,
             on_apply=self.apply_and_save,
             script_path=Path(__file__).resolve(),
+            active_hotkey=self.island.active_hotkey,
         )
         dlg.destroyed.connect(lambda: setattr(self, "_settings_dlg", None))
         self._settings_dlg = dlg
@@ -160,6 +163,25 @@ class DynamicIslandApp:
         if 0 <= idx < len(tabs):
             tabs.pop(idx)
             self.apply_and_save(self.config)
+
+    def _on_hotkey_status(self, preferred: str, active: str | None) -> None:
+        if self._settings_dlg is not None and hasattr(self._settings_dlg, "update_hotkey_status"):
+            self._settings_dlg.update_hotkey_status(preferred, active)
+
+        notice = (preferred, active)
+        if preferred == "Disabled" or active == preferred or notice == self._last_hotkey_notice:
+            return
+        self._last_hotkey_notice = notice
+        if active:
+            msg = f"{preferred} is in use by another app. Using {active} instead."
+        else:
+            msg = f"Could not register {preferred} (all fallback hotkeys are in use)."
+        self.tray.showMessage(
+            "Dynamic Island Hotkey",
+            msg,
+            QSystemTrayIcon.MessageIcon.Warning,
+            4500,
+        )
 
     def quit(self) -> None:
         self.tray.hide()

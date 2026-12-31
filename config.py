@@ -82,7 +82,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "icon": "◈",
             "color": "#4F8EF7",
             "action_type": "app",
-            "target": r"C:\Users\Dheeraj\AppData\Local\Programs\Antigravity IDE\Antigravity IDE.exe",
+            "target": r"%LOCALAPPDATA%\Programs\Antigravity IDE\Antigravity IDE.exe",
         },
         {
             "id": "google",

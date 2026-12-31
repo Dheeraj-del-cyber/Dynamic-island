@@ -302,6 +302,7 @@ class SettingsDialog(QDialog):
         on_apply: Callable[[dict[str, Any]], None],
         script_path: Any,
         parent: QWidget | None = None,
+        active_hotkey: str | None = None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Dynamic Island — Customization Studio")
@@ -312,7 +313,10 @@ class SettingsDialog(QDialog):
         self.config = copy.deepcopy(config)
         self._on_apply = on_apply
         self._script_path = script_path
+        self._active_hotkey = active_hotkey
         self._color_buttons: dict[str, QPushButton] = {}
+        self._sliders: dict[tuple[str, str], tuple[QSlider, QLabel]] = {}
+        self._hotkey_status_lbl: QLabel | None = None
 
         root = QVBoxLayout(self)
         title = QLabel("Dynamic Island Studio")
@@ -559,6 +563,24 @@ class SettingsDialog(QDialog):
         self.config["appearance"].update(values)
         for key in self._color_buttons:
             self._update_color_btn(key)
+
+        for (section, key), (slider, val_lbl) in self._sliders.items():
+            if section == "appearance" and key in self.config["appearance"]:
+                val = int(self.config["appearance"][key])
+                slider.blockSignals(True)
+                slider.setValue(val)
+                slider.blockSignals(False)
+                val_lbl.setText(str(val))
+
+        for chk, key in (
+            (self.prism_chk, "prism_glass"),
+            (self.liquid_chk, "liquid_glass"),
+            (self.frosted_chk, "frosted_glass"),
+        ):
+            chk.blockSignals(True)
+            chk.setChecked(bool(self.config["appearance"].get(key, False)))
+            chk.blockSignals(False)
+
         self._emit_apply()
 
     # ── Page 3: Clock, Motion & Power ──────────────────────────────────────
@@ -606,6 +628,11 @@ class SettingsDialog(QDialog):
             lambda: self._set_cfg("behavior", "hotkey", hotkey_combo.currentData())
         )
         anim_form.addRow("Global Hotkey (1-9 launch):", hotkey_combo)
+
+        self._hotkey_status_lbl = QLabel()
+        self._hotkey_status_lbl.setWordWrap(True)
+        self.update_hotkey_status(cur_hk, self._active_hotkey)
+        anim_form.addRow("", self._hotkey_status_lbl)
         layout.addWidget(anim_box)
 
         # Clock & Battery Saving
@@ -685,9 +712,31 @@ class SettingsDialog(QDialog):
             self._set_cfg(section, key, v)
 
         slider.valueChanged.connect(on_change)
+        self._sliders[(section, key)] = (slider, val_lbl)
         row.addWidget(slider)
         row.addWidget(val_lbl)
         form.addRow(label + ":", row)
+
+    def update_hotkey_status(self, preferred: str, active: str | None) -> None:
+        self._active_hotkey = active
+        if self._hotkey_status_lbl is None:
+            return
+        if preferred == "Disabled":
+            self._hotkey_status_lbl.setText("Global hotkey is disabled.")
+            self._hotkey_status_lbl.setStyleSheet("color: #9A9AA6; font-size: 11px;")
+        elif active == preferred:
+            self._hotkey_status_lbl.setText(f"Active: {active}")
+            self._hotkey_status_lbl.setStyleSheet("color: #30D158; font-size: 11px;")
+        elif active:
+            self._hotkey_status_lbl.setText(
+                f"Conflict: {preferred} is in use — fell back to {active}."
+            )
+            self._hotkey_status_lbl.setStyleSheet("color: #FFD60A; font-size: 11px;")
+        else:
+            self._hotkey_status_lbl.setText(
+                f"Unavailable: {preferred} and fallback hotkeys are in use."
+            )
+            self._hotkey_status_lbl.setStyleSheet("color: #FF453A; font-size: 11px;")
 
     def _set_cfg(self, section: str, key: str, value: Any) -> None:
         self.config[section][key] = value
