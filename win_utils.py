@@ -55,6 +55,23 @@ class _DISPLAY_BRIGHTNESS(ctypes.Structure):
     ]
 
 
+class _ACCENT_POLICY(ctypes.Structure):
+    _fields_ = [
+        ("AccentState", ctypes.c_int),
+        ("AccentFlags", ctypes.c_int),
+        ("GradientColor", ctypes.c_uint32),
+        ("AnimationId", ctypes.c_int),
+    ]
+
+
+class _WINDOWCOMPOSITIONATTRIBDATA(ctypes.Structure):
+    _fields_ = [
+        ("Attribute", ctypes.c_int),
+        ("Data", ctypes.c_void_p),
+        ("SizeOfData", ctypes.c_size_t),
+    ]
+
+
 def trim_working_set() -> None:
     """Ask Windows to trim cold initialization pages from the resident working set."""
     if sys.platform != "win32":
@@ -129,6 +146,39 @@ def apply_overlay_exstyle(hwnd: int) -> None:
     user32 = ctypes.windll.user32
     style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
     user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)
+
+
+def apply_acrylic_blur(
+    hwnd: int,
+    enable: bool,
+    rect_px: tuple[int, int, int, int] | None = None,
+    radius_px: int = 0,
+    tint_abgr: int = 0x55141824,
+) -> None:
+    """Enable/disable Windows Acrylic backdrop blur clipped to a rounded pill region."""
+    if sys.platform != "win32" or not hwnd:
+        return
+    user32 = ctypes.windll.user32
+    gdi32 = ctypes.windll.gdi32
+    try:
+        set_wca = user32.SetWindowCompositionAttribute
+    except AttributeError:
+        return
+
+    if enable and rect_px is not None:
+        l, t, r, b = rect_px
+        dia = max(2, int(radius_px * 2))
+        hrgn = gdi32.CreateRoundRectRgn(int(l), int(t), int(r) + 1, int(b) + 1, dia, dia)
+        if hrgn:
+            if not user32.SetWindowRgn(hwnd, hrgn, True):
+                gdi32.DeleteObject(hrgn)
+        accent = _ACCENT_POLICY(4, 2, int(tint_abgr) & 0xFFFFFFFF, 0)  # ACCENT_ENABLE_ACRYLICBLURBEHIND
+    else:
+        user32.SetWindowRgn(hwnd, None, True)
+        accent = _ACCENT_POLICY(0, 0, 0, 0)  # ACCENT_DISABLED
+
+    data = _WINDOWCOMPOSITIONATTRIBDATA(19, ctypes.addressof(accent), ctypes.sizeof(accent))
+    set_wca(hwnd, ctypes.byref(data))
 
 
 def set_no_activate(hwnd: int, no_activate: bool) -> None:
