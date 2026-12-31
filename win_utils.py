@@ -271,7 +271,7 @@ def launch_target(action_type: str, target: str) -> bool:
                 if chrome:
                     subprocess.Popen([chrome], creationflags=DETACHED_PROCESS, close_fds=True)
                     return True
-            os.startfile(target)  # type: ignore[attr-defined]
+            os.startfile(os.path.expandvars(target))  # type: ignore[attr-defined]
             return True
 
         if action_type == "command":
@@ -284,7 +284,7 @@ def launch_target(action_type: str, target: str) -> bool:
             return True
 
         # Fallback: try opening via shell
-        os.startfile(target)  # type: ignore[attr-defined]
+        os.startfile(os.path.expandvars(target))  # type: ignore[attr-defined]
         return True
     except OSError:
         return False
@@ -466,144 +466,3 @@ def set_startup_enabled(enabled: bool, script_path: Path) -> bool:
         return True
     except OSError:
         return False
-
-
-class BrightnessController:
-    """Zero-COM laptop display brightness via direct kernel LCD DeviceIoControl (WMI fallback)."""
-
-    _IOCTL_QUERY = 0x00230498
-    _IOCTL_SET = 0x0023049C
-    _INVALID_HANDLE = ctypes.c_void_p(-1).value
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._event = threading.Event()
-        self._pending_level: int | None = None
-        self._worker_started = False
-        self._lcd_supported: bool | None = None
-
-    @classmethod
-    def _open_lcd(cls, access: int) -> int | None:
-        k32 = ctypes.windll.kernel32
-        k32.CreateFileW.restype = wintypes.HANDLE
-        k32.DeviceIoControl.argtypes = [
-            wintypes.HANDLE,
-            wintypes.DWORD,
-            ctypes.c_void_p,
-            wintypes.DWORD,
-            ctypes.c_void_p,
-            wintypes.DWORD,
-            ctypes.POINTER(wintypes.DWORD),
-            ctypes.c_void_p,
-        ]
-        k32.DeviceIoControl.restype = wintypes.BOOL
-        k32.CloseHandle.argtypes = [wintypes.HANDLE]
-        k32.CloseHandle.restype = wintypes.BOOL
-        h = k32.CreateFileW(r"\\.\LCD", access, 3, None, 3, 0, None)
-        if not h or h == cls._INVALID_HANDLE:
-            return None
-        return h
-
-    def get_brightness(self) -> int | None:
-        """Read current display brightness (0-100) in <0.1ms via \\\\.\\LCD."""
-        if sys.platform != "win32":
-            return None
-        h = self._open_lcd(0x80000000)  # GENERIC_READ
-        if h is not None:
-            try:
-                db = _DISPLAY_BRIGHTNESS()
-                ret = wintypes.DWORD()
-                ok = ctypes.windll.kernel32.DeviceIoControl(
-                    h, self._IOCTL_QUERY, None, 0, ctypes.byref(db), ctypes.sizeof(db), ctypes.byref(ret), None
-                )
-                if ok:
-                    self._lcd_supported = True
-                    # Policy 1 = AC, 2 = DC, 3 = Both
-                    val = db.ucDCBrightness if db.ucDisplayPolicy == 2 else db.ucACBrightness
-                    return max(0, min(100, int(val)))
-            finally:
-                ctypes.windll.kernel32.CloseHandle(h)
-        self._lcd_supported = False
-        return self._wmi_get_brightness()
-
-    def set_brightness(self, level: int) -> None:
-        """Set display brightness immediately via \\\\.\\LCD (0.06ms) or async WMI fallback."""
-        if sys.platform != "win32":
-            return
-        clamped = max(0, min(100, int(level)))
-        if self._lcd_supported is not False:
-            h = self._open_lcd(0xC0000000)  # GENERIC_READ | GENERIC_WRITE
-            if h is not None:
-                try:
-                    db = _DISPLAY_BRIGHTNESS(3, clamped, clamped)
-                    ret = wintypes.DWORD()
-                    ok = ctypes.windll.kernel32.DeviceIoControl(
-                        h, self._IOCTL_SET, ctypes.byref(db), ctypes.sizeof(db), None, 0, ctypes.byref(ret), None
-                    )
-                    if ok:
-                        self._lcd_supported = True
-                        return
-                finally:
-                    ctypes.windll.kernel32.CloseHandle(h)
-            self._lcd_supported = False
-
-        # Fallback only if \\.\LCD is unavailable
-        with self._lock:
-            self._pending_level = clamped
-            if not self._worker_started:
-                self._worker_started = True
-                threading.Thread(target=self._wmi_worker_loop, daemon=True).start()
-        self._event.set()
-
-    @staticmethod
-    def _wmi_get_brightness() -> int | None:
-        try:
-            import pythoncom
-            import win32com.client
-
-            pythoncom.CoInitialize()
-            try:
-                wmi = win32com.client.GetObject(r"winmgmts:\\.\root\wmi")
-                items = list(wmi.InstancesOf("WmiMonitorBrightness"))
-                if items:
-                    return max(0, min(100, int(items[0].CurrentBrightness)))
-            finally:
-                pythoncom.CoUninitialize()
-        except Exception:
-            return None
-        return None
-
-    def _wmi_worker_loop(self) -> None:
-        try:
-            import pythoncom
-            import win32com.client
-        except ImportError:
-            return
-
-        pythoncom.CoInitialize()
-        wmi = None
-        try:
-            while True:
-                self._event.wait()
-                while True:
-                    with self._lock:
-                        target = self._pending_level
-                        self._pending_level = None
-                        self._event.clear()
-                    if target is None:
-                        break
-                    try:
-                        if wmi is None:
-                            wmi = win32com.client.GetObject(r"winmgmts:\\.\root\wmi")
-                        for m in wmi.InstancesOf("WmiMonitorBrightnessMethods"):
-                            in_params = m.Methods_("WmiSetBrightness").InParameters.SpawnInstance_()
-                            in_params.Brightness = target
-                            in_params.Timeout = 1
-                            m.ExecMethod_("WmiSetBrightness", in_params)
-                    except Exception:
-                        wmi = None
-                    with self._lock:
-                        if self._pending_level is None:
-                            break
-        finally:
-            pythoncom.CoUninitialize()

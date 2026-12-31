@@ -313,6 +313,7 @@ class SettingsDialog(QDialog):
         self._on_apply = on_apply
         self._script_path = script_path
         self._color_buttons: dict[str, QPushButton] = {}
+        self._sliders: dict[tuple[str, str], tuple[QSlider, QLabel]] = {}
 
         root = QVBoxLayout(self)
         title = QLabel("Dynamic Island Studio")
@@ -559,6 +560,24 @@ class SettingsDialog(QDialog):
         self.config["appearance"].update(values)
         for key in self._color_buttons:
             self._update_color_btn(key)
+
+        for (section, key), (slider, val_lbl) in self._sliders.items():
+            if section == "appearance" and key in self.config["appearance"]:
+                val = int(self.config["appearance"][key])
+                slider.blockSignals(True)
+                slider.setValue(val)
+                slider.blockSignals(False)
+                val_lbl.setText(str(val))
+
+        for chk, key in (
+            (self.prism_chk, "prism_glass"),
+            (self.liquid_chk, "liquid_glass"),
+            (self.frosted_chk, "frosted_glass"),
+        ):
+            chk.blockSignals(True)
+            chk.setChecked(bool(self.config["appearance"].get(key, False)))
+            chk.blockSignals(False)
+
         self._emit_apply()
 
     # ── Page 3: Clock, Motion & Power ──────────────────────────────────────
@@ -685,6 +704,7 @@ class SettingsDialog(QDialog):
             self._set_cfg(section, key, v)
 
         slider.valueChanged.connect(on_change)
+        self._sliders[(section, key)] = (slider, val_lbl)
         row.addWidget(slider)
         row.addWidget(val_lbl)
         form.addRow(label + ":", row)

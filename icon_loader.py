@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import os
 import re
 import shutil
 import threading
@@ -21,7 +22,7 @@ ICONS_DIR = Path(__file__).resolve().parent / "icons"
 
 def _resolve_app_executable(target: str) -> str | None:
     """Resolve common Windows app aliases or paths to a real executable for icon extraction."""
-    raw = (target or "").strip().strip('"')
+    raw = os.path.expandvars((target or "").strip().strip('"'))
     if not raw:
         return None
 

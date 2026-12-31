@@ -92,6 +92,7 @@ class DynamicIslandWidget(QWidget):
         self._progress: float = 0.0  # 0.0 = collapsed, 1.0 = expanded
         self._is_expanded: bool = False
         self._is_pinned: bool = False
+        self._menu_open: bool = False
         self._hidden_by_fullscreen: bool = False
         self._manually_hidden: bool = False
         self._hovered_tab_idx: int = -1
@@ -545,7 +546,7 @@ class DynamicIslandWidget(QWidget):
         self.update()
 
     def _maybe_collapse(self) -> None:
-        if self._is_pinned or self._brightness_dragging:
+        if self._is_pinned or self._brightness_dragging or self._menu_open:
             return
         local_pos = self.mapFromGlobal(QCursor.pos())
         if not self._pill_rect().adjusted(-6, -6, 6, 8).contains(QPointF(local_pos)):
@@ -623,6 +624,7 @@ class DynamicIslandWidget(QWidget):
             self.config["behavior"].get("expand_on_hover", True)
             and not self._is_pinned
             and not self._brightness_dragging
+            and not self._menu_open
         ):
             delay = int(self.config["behavior"].get("collapse_delay_ms", 160))
             self._collapse_timer.start(max(40, delay))
@@ -639,7 +641,12 @@ class DynamicIslandWidget(QWidget):
         if self.config["behavior"].get("expand_on_hover", True):
             if pill.contains(pos):
                 self._trigger_hover_expand()
-            elif self._is_expanded and not self._is_pinned and not self._collapse_timer.isActive():
+            elif (
+                self._is_expanded
+                and not self._is_pinned
+                and not self._menu_open
+                and not self._collapse_timer.isActive()
+            ):
                 delay = int(self.config["behavior"].get("collapse_delay_ms", 160))
                 self._collapse_timer.start(max(40, delay))
 
@@ -826,7 +833,13 @@ class DynamicIslandWidget(QWidget):
         menu.addSeparator()
         settings_act = menu.addAction("Customize Island...")
 
-        chosen = menu.exec(global_pos)
+        self._menu_open = True
+        self._collapse_timer.stop()
+        try:
+            chosen = menu.exec(global_pos)
+        finally:
+            self._menu_open = False
+
         if chosen == open_act:
             launch_target(tab.get("action_type", "url"), tab.get("target", ""))
         elif chosen == edit_act:
@@ -835,6 +848,10 @@ class DynamicIslandWidget(QWidget):
             self.remove_tab_requested.emit(idx)
         elif chosen == settings_act:
             self.open_settings_requested.emit()
+
+        if self.config["behavior"].get("expand_on_hover", True) and not self._is_pinned:
+            delay = int(self.config["behavior"].get("collapse_delay_ms", 160))
+            self._collapse_timer.start(max(40, delay))
 
     def _show_island_context_menu(self, global_pos) -> None:
         menu = QMenu(self)
@@ -846,7 +863,13 @@ class DynamicIslandWidget(QWidget):
         hide_act = menu.addAction("Hide Island")
         quit_act = menu.addAction("Quit")
 
-        chosen = menu.exec(global_pos)
+        self._menu_open = True
+        self._collapse_timer.stop()
+        try:
+            chosen = menu.exec(global_pos)
+        finally:
+            self._menu_open = False
+
         if chosen == pin_act:
             self._is_pinned = not self._is_pinned
             if self._is_pinned:
@@ -860,6 +883,10 @@ class DynamicIslandWidget(QWidget):
             self.set_manually_hidden(True)
         elif chosen == quit_act:
             self.quit_requested.emit()
+
+        if self.config["behavior"].get("expand_on_hover", True) and not self._is_pinned:
+            delay = int(self.config["behavior"].get("collapse_delay_ms", 160))
+            self._collapse_timer.start(max(40, delay))
 
     @staticmethod
     def _menu_stylesheet() -> str:
@@ -1249,7 +1276,65 @@ class DynamicIslandWidget(QWidget):
                 bat_text,
                 muted_col,
             )
-            right_start = body_x - gap_icon - text_w - 6.0
+            right_start = body_x - gap_icon - text_w - 8.0
+
+        # ── Header: Compact Action Buttons (Settings, Add, Pin) ──
+        btn_sz = 18.0
+        btn_gap = 4.0
+        btn_y = header_y + (24.0 - btn_sz) / 2.0
+        btn_x = right_start - btn_sz
+        accent_col = _qcolor(app_cfg.get("accent_color", "#0A84FF"), int(235 * alpha))
+
+        for key in ("settings", "add", "pin"):
+            rect = QRectF(btn_x, btn_y, btn_sz, btn_sz)
+            self._action_rects[key] = rect
+            is_hov = self._hovered_action == key
+            is_active_pin = key == "pin" and self._is_pinned
+
+            if is_active_pin:
+                bg_c = _qcolor(app_cfg.get("accent_color", "#0A84FF"), int((115 if is_hov else 85) * alpha))
+                bd_c = accent_col
+            elif is_hov:
+                bg_c = QColor(255, 255, 255, int(52 * alpha))
+                bd_c = QColor(255, 255, 255, int(135 * alpha))
+            else:
+                bg_c = QColor(255, 255, 255, int(20 * alpha))
+                bd_c = QColor(255, 255, 255, int(50 * alpha))
+
+            painter.setBrush(bg_c)
+            painter.setPen(QPen(bd_c, 0.85))
+            painter.drawEllipse(rect)
+
+            c = rect.center()
+            icon_pen = QPen(
+                QColor(255, 255, 255, int((245 if (is_hov or is_active_pin) else 190) * alpha)),
+                1.35,
+                Qt.PenStyle.SolidLine,
+                Qt.PenCapStyle.RoundCap,
+            )
+            painter.setPen(icon_pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+
+            if key == "add":
+                painter.drawLine(QPointF(c.x() - 3.4, c.y()), QPointF(c.x() + 3.4, c.y()))
+                painter.drawLine(QPointF(c.x(), c.y() - 3.4), QPointF(c.x(), c.y() + 3.4))
+            elif key == "pin":
+                # Minimal pin/lock dot-and-ring glyph
+                painter.drawEllipse(c, 3.0, 3.0)
+                if is_active_pin:
+                    painter.setPen(Qt.PenStyle.NoPen)
+                    painter.setBrush(QColor(255, 255, 255, int(245 * alpha)))
+                    painter.drawEllipse(c, 1.4, 1.4)
+            elif key == "settings":
+                # Three horizontal micro-dots for studio/settings
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QColor(255, 255, 255, int((245 if is_hov else 190) * alpha)))
+                for dx in (-3.4, 0.0, 3.4):
+                    painter.drawEllipse(QPointF(c.x() + dx, c.y()), 1.05, 1.05)
+
+            btn_x -= btn_sz + btn_gap
+
+        right_start = btn_x + btn_sz - 4.0
 
         # ── Header Center: Creative Solar Liquid Brightness Capsule ──
         if app_cfg.get("show_brightness", True) and self._brightness is not None:
