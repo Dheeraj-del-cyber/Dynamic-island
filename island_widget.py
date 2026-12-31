@@ -172,6 +172,14 @@ class DynamicIslandWidget(QWidget):
         self._media_rects: dict[str, QRectF] = {}
         self._hovered_media_btn: str = ""
         self._wave_phase: float = 0.0
+        self._music_player_mode: bool = False
+        self._music_morph: float = 0.0
+        self._music_morph_vel: float = 0.0
+        self._music_morph_ts: float = 0.0
+        self._art_scale: float = 1.0
+        self._timeline_rect: QRectF = QRectF()
+        self._timeline_dragging: bool = False
+        self._timeline_hover: bool = False
 
         self._timer_total_sec: int = 0
         self._timer_remaining_sec: int = 0
@@ -237,8 +245,13 @@ class DynamicIslandWidget(QWidget):
         self._dock_timer.timeout.connect(self._tick_dock_magnification)
 
         self._wave_timer = QTimer(self)
-        self._wave_timer.setInterval(120)
+        self._wave_timer.setInterval(90)
         self._wave_timer.timeout.connect(self._tick_waveform)
+
+        self._music_timer = QTimer(self)
+        self._music_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._music_timer.setInterval(8)
+        self._music_timer.timeout.connect(self._tick_music_morph)
 
         self._countdown_timer = QTimer(self)
         self._countdown_timer.setInterval(1000)
@@ -257,6 +270,7 @@ class DynamicIslandWidget(QWidget):
         self._fullscreen_timer.stop()
         self._clock_timer.stop()
         self._wave_timer.stop()
+        self._music_timer.stop()
         self._countdown_timer.stop()
         self._media.stop()
         unregister_global_hotkey(int(self.winId()), HOTKEY_ID)
@@ -356,7 +370,9 @@ class DynamicIslandWidget(QWidget):
 
     def _effective_expanded_height(self) -> float:
         base_eh = float(self.config["appearance"]["expanded_height"])
-        return base_eh + (34.0 if self._activity_bar_active() else 0.0)
+        bar_h = base_eh + (34.0 if self._activity_bar_active() else 0.0)
+        player_h = max(bar_h, 206.0)
+        return _lerp(bar_h, player_h, max(0.0, min(1.0, self._music_morph)))
 
     def _is_animating(self) -> bool:
         return self._spring_timer.isActive() or self._anim.state() == QVariantAnimation.State.Running
@@ -562,10 +578,58 @@ class DynamicIslandWidget(QWidget):
             self._wave_timer.stop()
 
     def _tick_waveform(self) -> None:
-        self._wave_phase = (self._wave_phase + 0.55) % (math.tau * 4.0)
+        self._wave_phase = (self._wave_phase + 0.48) % (math.tau * 4.0)
+        target_art = 1.0 if self._media.is_playing else 0.85
+        self._art_scale += (target_art - self._art_scale) * 0.22
         self.update()
 
+    def _set_music_player_mode(self, enabled: bool) -> None:
+        want = bool(enabled) and bool(self.config["appearance"].get("show_media", True)) and self._media.has_session
+        if want == self._music_player_mode:
+            return
+        self._music_player_mode = want
+        self._music_morph_ts = time.monotonic()
+        if self._expanded_bounds_active:
+            self._reposition_window(expanded_mode=True)
+        if not self._music_timer.isActive():
+            self._music_timer.start()
+
+    def _tick_music_morph(self) -> None:
+        now = time.monotonic()
+        dt = max(0.002, min(0.032, now - self._music_morph_ts))
+        self._music_morph_ts = now
+
+        target = 1.0 if self._music_player_mode else 0.0
+        w0 = 20.0
+        zeta = 0.78 if target > 0.5 else 0.92
+        sub_dt = dt * 0.5
+        for _ in range(2):
+            accel = -(w0 * w0) * (self._music_morph - target) - (2.0 * zeta * w0) * self._music_morph_vel
+            self._music_morph_vel += accel * sub_dt
+            self._music_morph += self._music_morph_vel * sub_dt
+
+        target_art = 1.0 if self._media.is_playing else 0.85
+        self._art_scale += (target_art - self._art_scale) * 0.25
+
+        if abs(self._music_morph - target) < 0.0015 and abs(self._music_morph_vel) < 0.02:
+            self._music_morph = target
+            self._music_morph_vel = 0.0
+            self._music_timer.stop()
+
+        self._sync_acrylic_blur()
+        self.update()
+
+    def _seek_from_x(self, x: float) -> float:
+        r = self._timeline_rect
+        dur = self._media.duration_sec
+        if r.width() <= 1.0 or dur <= 0.0:
+            return 0.0
+        ratio = max(0.0, min(1.0, (x - r.left()) / r.width()))
+        return ratio * dur
+
     def _on_media_updated(self) -> None:
+        if not self._media.has_session and self._music_player_mode:
+            self._set_music_player_mode(False)
         if self._expanded_bounds_active:
             self._reposition_window(expanded_mode=True)
         self._sync_waveform_timer()
@@ -927,6 +991,10 @@ class DynamicIslandWidget(QWidget):
             self._set_capsule_value(self._brightness_from_x(pos.x()))
             return
 
+        if self._timeline_dragging:
+            self._media.seek(self._seek_from_x(pos.x()))
+            return
+
         if self._drag_tab_idx != -1 and self._drag_start_pos is not None:
             if (
                 not self._dragging_tab
@@ -978,13 +1046,15 @@ class DynamicIslandWidget(QWidget):
                 if mrect.contains(pos):
                     new_media_hov = mkey
                     break
+            if not new_media_hov and self._music_morph > 0.6 and self._timeline_rect.adjusted(-4, -6, 4, 6).contains(pos):
+                new_media_hov = "timeline"
             for tkey, trect in self._timer_rects.items():
                 if trect.contains(pos):
                     new_timer_hov = tkey
                     break
 
             row_top_approx = pill.top() + (70.0 if self._activity_bar_active() else 38.0)
-            if pos.y() >= row_top_approx and pill.contains(pos):
+            if self._music_morph < 0.35 and pos.y() >= row_top_approx and pill.contains(pos):
                 dock_active = True
                 self._dock_mouse_x = pos.x()
                 if not self._dock_timer.isActive():
@@ -1086,7 +1156,13 @@ class DynamicIslandWidget(QWidget):
                 self._set_capsule_value(self._brightness_from_x(pos.x()))
                 return
 
-        # Check Live Media transport controls
+        # Check iPhone Music Timeline scrubbing
+        if self._music_morph > 0.6 and self._media.duration_sec > 0.0 and self._timeline_rect.adjusted(-4, -6, 4, 6).contains(pos):
+            self._timeline_dragging = True
+            self._media.seek(self._seek_from_x(pos.x()))
+            return
+
+        # Check Live Media transport & player morph controls
         for mkey, mrect in self._media_rects.items():
             if mrect.contains(pos):
                 if mkey == "prev":
@@ -1095,6 +1171,10 @@ class DynamicIslandWidget(QWidget):
                     self._media.play_pause()
                 elif mkey == "next":
                     self._media.next_track()
+                elif mkey == "open_player":
+                    self._set_music_player_mode(True)
+                elif mkey == "close_player":
+                    self._set_music_player_mode(False)
                 return
 
         # Check Timer controls
@@ -1149,6 +1229,12 @@ class DynamicIslandWidget(QWidget):
                     self._on_config_changed(self.config)
             else:
                 self._launch_tab_by_index(idx)
+            super().mouseReleaseEvent(event)
+            return
+
+        if event.button() == Qt.MouseButton.LeftButton and self._timeline_dragging:
+            self._timeline_dragging = False
+            self.update()
             super().mouseReleaseEvent(event)
             return
 
@@ -1702,7 +1788,22 @@ class DynamicIslandWidget(QWidget):
                 t_col,
             )
         elif media_playing:
-            time_rect = QRectF(dot_x + 9.0, pill.top(), pill.width() - 56.0, pill.height())
+            # Mini album cover on left (replaces dot) + live album-tinted waveform on right
+            art_sz = max(12.0, min(18.0, pill.height() - 6.0))
+            if self._media.artwork is not None and not self._media.artwork.isNull():
+                art_r = QRectF(pill.left() + 8.0, dot_y - art_sz / 2.0, art_sz, art_sz)
+                art_p = QPainterPath()
+                art_p.addRoundedRect(art_r, 4.0, 4.0)
+                painter.save()
+                painter.setOpacity(alpha)
+                painter.setClipPath(art_p)
+                painter.drawPixmap(art_r, self._media.artwork, QRectF(self._media.artwork.rect()))
+                painter.restore()
+                t_left = art_r.right() + 6.0
+            else:
+                t_left = dot_x + 9.0
+
+            time_rect = QRectF(t_left, pill.top(), pill.right() - t_left - 34.0, pill.height())
             self._draw_crisp_text(
                 painter,
                 time_rect,
@@ -1710,18 +1811,19 @@ class DynamicIslandWidget(QWidget):
                 self._time_str,
                 text_col,
             )
-            # Compact 4-bar audio waveform visualizer on right
-            bar_w = 2.4
-            bar_gap = 2.2
-            start_x = pill.right() - 14.0 - 3 * (bar_w + bar_gap)
-            accent = _qcolor(app_cfg.get("accent_color", "#0A84FF"), int(235 * alpha))
+            # Compact 5-bar iOS audio waveform visualizer on right
+            bar_w = 2.1
+            bar_gap = 1.9
+            start_x = pill.right() - 12.0 - 4 * (bar_w + bar_gap)
+            accent = QColor(self._media.accent_color)
+            accent.setAlpha(int(240 * alpha))
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(accent)
-            for b in range(4):
-                amp = 0.35 + 0.65 * abs(math.sin(self._wave_phase + b * 1.15))
-                bh = max(4.0, (pill.height() - 10.0) * amp)
+            for b in range(5):
+                amp = 0.28 + 0.72 * abs(math.sin(self._wave_phase + b * 1.05))
+                bh = max(3.5, (pill.height() - 9.0) * amp)
                 bx = start_x + b * (bar_w + bar_gap)
-                painter.drawRoundedRect(QRectF(bx, dot_y - bh / 2.0, bar_w, bh), 1.2, 1.2)
+                painter.drawRoundedRect(QRectF(bx, dot_y - bh / 2.0, bar_w, bh), 1.05, 1.05)
         elif show_dots and tabs:
             time_rect = QRectF(dot_x + 9.0, pill.top(), pill.width() - 78.0, pill.height())
             self._draw_crisp_text(
@@ -1927,15 +2029,34 @@ class DynamicIslandWidget(QWidget):
             self._bright_down_rect = QRectF()
             self._bright_up_rect = QRectF()
 
-        # ── Optional Live Media / Timer Activity Strip ──
+        # ── Optional Live Media / Timer Activity Strip & iPhone Music Player Morph ──
         self._media_rects = {}
         self._timer_rects = {}
+        self._timeline_rect = QRectF()
+        morph = max(0.0, min(1.0, self._music_morph))
+
+        if morph > 0.02 and self._media.has_session:
+            player_rect = QRectF(
+                pill.left() + pad_x,
+                header_y + 30.0,
+                pill.width() - pad_x * 2,
+                max(112.0, pill.bottom() - (header_y + 30.0) - 12.0),
+            )
+            self._paint_music_player(painter, player_rect, alpha * morph, font_family, text_col, muted_col)
+
+        tabs_alpha = alpha * max(0.0, 1.0 - morph * 1.35)
+        if tabs_alpha <= 0.02:
+            self._tab_rects = []
+            return
+
         if self._activity_bar_active():
             act_rect = QRectF(pill.left() + pad_x, header_y + 30.0, pill.width() - pad_x * 2, 28.0)
-            self._paint_activity_bar(painter, act_rect, alpha, font_family, text_col, muted_col)
+            self._paint_activity_bar(painter, act_rect, tabs_alpha, font_family, text_col, muted_col)
             row_top = header_y + 64.0
         else:
             row_top = header_y + 34.0
+
+        alpha = tabs_alpha
 
         # ── Tabs Row ──
         tabs = self.config.get("tabs", [])
@@ -2280,6 +2401,7 @@ class DynamicIslandWidget(QWidget):
 
             txt_x = art_rect.right() + 7.0
             txt_w = max(40.0, right_lim - txt_x - 4.0)
+            self._media_rects["open_player"] = QRectF(rect.left() + 2.0, rect.top(), max(30.0, right_lim - rect.left() - 4.0), rect.height())
             track_str = self._media.title or "Playing Media"
             if self._media.artist:
                 track_str = f"{track_str}  •  {self._media.artist}"
@@ -2293,6 +2415,197 @@ class DynamicIslandWidget(QWidget):
                 elided,
                 text_col if self._media.is_playing else muted_col,
             )
+
+    def _paint_music_player(
+        self,
+        painter: QPainter,
+        rect: QRectF,
+        alpha: float,
+        font_family: str,
+        text_col: QColor,
+        muted_col: QColor,
+    ) -> None:
+        """Render full iPhone (iOS) Dynamic Island Music Player with album art, waveform & timeline."""
+        accent = QColor(self._media.accent_color)
+        accent_glow = QColor(accent)
+        accent_glow.setAlpha(int(68 * alpha))
+
+        # Subtle album-tinted ambient glow inside the player card
+        card_path = QPainterPath()
+        card_path.addRoundedRect(rect, 18.0, 18.0)
+        painter.setPen(QPen(QColor(255, 255, 255, int(44 * alpha)), 0.85))
+        painter.setBrush(QColor(255, 255, 255, int(16 * alpha)))
+        painter.drawPath(card_path)
+
+        # 1. Large rounded-square Album Cover (scales smoothly on play/pause like iOS)
+        base_art = 60.0
+        art_sz = base_art * max(0.80, min(1.02, self._art_scale))
+        art_cx = rect.left() + 12.0 + base_art / 2.0
+        art_cy = rect.top() + 10.0 + base_art / 2.0
+        art_rect = QRectF(art_cx - art_sz / 2.0, art_cy - art_sz / 2.0, art_sz, art_sz)
+
+        glow_r = QRadialGradient(QPointF(art_cx, art_cy), base_art * 0.95)
+        glow_r.setColorAt(0.0, accent_glow)
+        glow_r.setColorAt(1.0, QColor(0, 0, 0, 0))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(glow_r)
+        painter.drawEllipse(QPointF(art_cx, art_cy), base_art * 0.9, base_art * 0.9)
+
+        if self._media.artwork is not None and not self._media.artwork.isNull():
+            art_path = QPainterPath()
+            art_path.addRoundedRect(art_rect, 13.0, 13.0)
+            painter.save()
+            painter.setOpacity(alpha)
+            painter.setClipPath(art_path)
+            painter.drawPixmap(art_rect, self._media.artwork, QRectF(self._media.artwork.rect()))
+            painter.restore()
+            painter.setPen(QPen(QColor(255, 255, 255, int(75 * alpha)), 0.9))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRoundedRect(art_rect, 13.0, 13.0)
+        else:
+            painter.setPen(QPen(QColor(255, 255, 255, int(65 * alpha)), 0.9))
+            painter.setBrush(QColor(255, 255, 255, int(30 * alpha)))
+            painter.drawRoundedRect(art_rect, 13.0, 13.0)
+            painter.setFont(QFont("Segoe UI Emoji", 20))
+            painter.setPen(text_col)
+            painter.drawText(art_rect, Qt.AlignmentFlag.AlignCenter, "♪")
+
+        # 2. Top-Right: Live 6-bar iOS Waveform + Back-to-Apps pill
+        back_w, back_h = 54.0, 20.0
+        back_rect = QRectF(rect.right() - back_w - 10.0, rect.top() + 10.0, back_w, back_h)
+        self._media_rects["close_player"] = back_rect
+        b_hov = self._hovered_media_btn == "close_player"
+        painter.setPen(QPen(QColor(255, 255, 255, int((95 if b_hov else 48) * alpha)), 0.8))
+        painter.setBrush(QColor(255, 255, 255, int((52 if b_hov else 22) * alpha)))
+        painter.drawRoundedRect(back_rect, 10.0, 10.0)
+        painter.setFont(QFont(font_family, 8, QFont.Weight.DemiBold))
+        self._draw_crisp_text(painter, back_rect, Qt.AlignmentFlag.AlignCenter, "‹ Apps", text_col)
+
+        wave_x = back_rect.left() - 34.0
+        wave_cy = back_rect.center().y()
+        wave_col = QColor(accent)
+        wave_col.setAlpha(int((240 if self._media.is_playing else 120) * alpha))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(wave_col)
+        for b in range(6):
+            amp = (0.28 + 0.72 * abs(math.sin(self._wave_phase + b * 0.95))) if self._media.is_playing else 0.25
+            bh = max(3.0, 15.0 * amp)
+            bx = wave_x + b * 4.4
+            painter.drawRoundedRect(QRectF(bx, wave_cy - bh / 2.0, 2.4, bh), 1.2, 1.2)
+
+        # 3. Track Title & Artist
+        info_x = rect.left() + 12.0 + base_art + 12.0
+        info_w = max(60.0, wave_x - info_x - 8.0)
+        title_font = QFont(font_family, 12, QFont.Weight.Bold)
+        painter.setFont(title_font)
+        title_txt = QFontMetrics(title_font).elidedText(
+            self._media.title or "Playing Media", Qt.TextElideMode.ElideRight, int(info_w)
+        )
+        self._draw_crisp_text(
+            painter,
+            QRectF(info_x, rect.top() + 12.0, info_w, 22.0),
+            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+            title_txt,
+            text_col,
+        )
+
+        artist_font = QFont(font_family, 9, QFont.Weight.Medium)
+        painter.setFont(artist_font)
+        artist_txt = QFontMetrics(artist_font).elidedText(
+            self._media.artist or "Unknown Artist", Qt.TextElideMode.ElideRight, int(info_w)
+        )
+        self._draw_crisp_text(
+            painter,
+            QRectF(info_x, rect.top() + 34.0, info_w, 18.0),
+            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+            artist_txt,
+            muted_col,
+        )
+
+        # 4. iOS Music Timeline / Scrubber (elapsed • track • -remaining)
+        dur = self._media.duration_sec
+        pos_sec = self._media.current_position_sec()
+        ratio = max(0.0, min(1.0, pos_sec / dur)) if dur > 0.0 else 0.0
+
+        tl_y = rect.top() + 78.0
+        time_font = QFont(font_family, 8, QFont.Weight.Medium)
+        painter.setFont(time_font)
+        elapsed_str = self._format_timer(int(pos_sec)) if dur > 0 else "0:00"
+        rem_str = f"-{self._format_timer(int(max(0.0, dur - pos_sec)))}" if dur > 0 else "-0:00"
+
+        el_rect = QRectF(rect.left() + 12.0, tl_y - 8.0, 36.0, 16.0)
+        rem_rect = QRectF(rect.right() - 52.0, tl_y - 8.0, 40.0, 16.0)
+        self._draw_crisp_text(painter, el_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, elapsed_str, muted_col)
+        self._draw_crisp_text(painter, rem_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, rem_str, muted_col)
+
+        tl_active = self._timeline_dragging or self._hovered_media_btn == "timeline"
+        bar_h = 6.0 if tl_active else 4.0
+        bar_left = el_rect.right() + 6.0
+        bar_right = rem_rect.left() - 6.0
+        track_rect = QRectF(bar_left, tl_y - bar_h / 2.0, max(40.0, bar_right - bar_left), bar_h)
+        self._timeline_rect = track_rect
+
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(255, 255, 255, int(45 * alpha)))
+        painter.drawRoundedRect(track_rect, bar_h / 2.0, bar_h / 2.0)
+
+        fill_w = track_rect.width() * ratio
+        if fill_w > 0.5:
+            fill_rect = QRectF(track_rect.left(), track_rect.top(), fill_w, bar_h)
+            fill_col = QColor(255, 255, 255, int((245 if tl_active else 215) * alpha))
+            painter.setBrush(fill_col)
+            painter.drawRoundedRect(fill_rect, bar_h / 2.0, bar_h / 2.0)
+
+        if tl_active and dur > 0.0:
+            knob_x = track_rect.left() + fill_w
+            painter.setBrush(QColor(255, 255, 255, int(250 * alpha)))
+            painter.drawEllipse(QPointF(knob_x, tl_y), 5.0, 5.0)
+
+        # 5. Centered iOS Transport Controls (Prev • Play/Pause • Next)
+        ctrl_cy = rect.bottom() - 22.0
+        cx = rect.center().x()
+        specs = [
+            ("prev", cx - 54.0, 28.0),
+            ("play", cx, 34.0),
+            ("next", cx + 54.0, 28.0),
+        ]
+        for mkey, bx, bsz in specs:
+            brect = QRectF(bx - bsz / 2.0, ctrl_cy - bsz / 2.0, bsz, bsz)
+            self._media_rects[mkey] = brect
+            mhov = self._hovered_media_btn == mkey
+            painter.setPen(Qt.PenStyle.NoPen)
+            if mkey == "play":
+                painter.setBrush(QColor(255, 255, 255, int((68 if mhov else 38) * alpha)))
+            else:
+                painter.setBrush(QColor(255, 255, 255, int((48 if mhov else 0) * alpha)))
+            painter.drawEllipse(brect)
+
+            mc = brect.center()
+            painter.setBrush(QColor(255, 255, 255, int((255 if mhov else 230) * alpha)))
+            if mkey == "play":
+                if self._media.is_playing:
+                    painter.drawRoundedRect(QRectF(mc.x() - 4.5, mc.y() - 5.5, 3.0, 11.0), 1.0, 1.0)
+                    painter.drawRoundedRect(QRectF(mc.x() + 1.5, mc.y() - 5.5, 3.0, 11.0), 1.0, 1.0)
+                else:
+                    painter.drawPolygon(QPolygonF([
+                        QPointF(mc.x() - 3.5, mc.y() - 6.0),
+                        QPointF(mc.x() + 6.0, mc.y()),
+                        QPointF(mc.x() - 3.5, mc.y() + 6.0),
+                    ]))
+            elif mkey == "next":
+                painter.drawPolygon(QPolygonF([
+                    QPointF(mc.x() - 5.5, mc.y() - 4.5),
+                    QPointF(mc.x() + 2.0, mc.y()),
+                    QPointF(mc.x() - 5.5, mc.y() + 4.5),
+                ]))
+                painter.drawRoundedRect(QRectF(mc.x() + 2.8, mc.y() - 4.5, 2.0, 9.0), 0.8, 0.8)
+            elif mkey == "prev":
+                painter.drawPolygon(QPolygonF([
+                    QPointF(mc.x() + 5.5, mc.y() - 4.5),
+                    QPointF(mc.x() - 2.0, mc.y()),
+                    QPointF(mc.x() + 5.5, mc.y() + 4.5),
+                ]))
+                painter.drawRoundedRect(QRectF(mc.x() - 4.8, mc.y() - 4.5, 2.0, 9.0), 0.8, 0.8)
 
     def _paint_brightness_capsule(
         self,
