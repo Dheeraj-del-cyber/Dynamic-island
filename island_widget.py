@@ -774,6 +774,10 @@ class DynamicIslandWidget(QWidget):
         self._drag_start_pos = None
         self._dragging_tab = False
         self._drag_reordered = False
+        self._music_player_mode = False
+        self._music_morph = 0.0
+        self._music_morph_vel = 0.0
+        self._music_timer.stop()
         if not self._is_expanded and not self._is_animating():
             return
         self._is_expanded = False
@@ -1114,7 +1118,7 @@ class DynamicIslandWidget(QWidget):
                 new_b_hover = "track"
 
             for mkey, mrect in self._media_rects.items():
-                if mrect.contains(pos):
+                if mkey != "player_card" and mrect.contains(pos):
                     new_media_hov = mkey
                     break
             if not new_media_hov and self._music_morph > 0.6 and self._timeline_rect.adjusted(-4, -6, 4, 6).contains(pos):
@@ -1246,6 +1250,8 @@ class DynamicIslandWidget(QWidget):
                     self._set_music_player_mode(True)
                 elif mkey == "close_player":
                     self._set_music_player_mode(False)
+                elif mkey == "player_card":
+                    pass
                 return
 
         # Check Timer controls
@@ -2163,6 +2169,7 @@ class DynamicIslandWidget(QWidget):
         tabs = self.config.get("tabs", [])
         self._tab_rects = []
         if not tabs:
+            self._tab_base_centers = []
             painter.setFont(QFont(font_family, 10))
             painter.setPen(muted_col)
             painter.drawText(
@@ -2720,6 +2727,9 @@ class DynamicIslandWidget(QWidget):
                     QPointF(mc.x() + 5.5, mc.y() + 4.5),
                 ]))
                 painter.drawRoundedRect(QRectF(mc.x() - 4.8, mc.y() - 4.5, 2.0, 9.0), 0.8, 0.8)
+
+        # Register player_card last so transport/close buttons match first on click
+        self._media_rects["player_card"] = rect
 
     def _paint_brightness_capsule(
         self,

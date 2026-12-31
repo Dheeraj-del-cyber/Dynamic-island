@@ -816,5 +816,9 @@ class SettingsDialog(QDialog):
         )
         if ans == QMessageBox.StandardButton.Yes:
             self.config = reset_config()
+            set_startup_enabled(
+                bool(self.config["behavior"].get("launch_at_startup", True)),
+                self._script_path,
+            )
             self._emit_apply()
             self.close()

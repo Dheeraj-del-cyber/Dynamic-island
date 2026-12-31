@@ -75,7 +75,7 @@ if ($session) {
 def _extract_accent_color(img: QImage) -> QColor:
     """Sample a vibrant accent color from album artwork for iOS Dynamic Island glow/waveform."""
     small = img.scaled(12, 12, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.FastTransformation)
-    best = QColor("#FA2D48")
+    best = QColor("#0A84FF")
     best_score = -1.0
     for y in range(small.height()):
         for x in range(small.width()):
@@ -83,12 +83,12 @@ def _extract_accent_color(img: QImage) -> QColor:
             if c.alpha() < 120:
                 continue
             h, s, v, _ = c.getHsvF()
-            if v < 0.18:
+            if h < 0.0 or s < 0.12 or v < 0.18:
                 continue
             score = s * 1.4 + v * 0.4
             if score > best_score:
                 best_score = score
-                best = QColor.fromHsvF(max(0.0, h), max(0.45, min(0.95, s)), max(0.68, v))
+                best = QColor.fromHsvF(h, max(0.45, min(0.95, s)), max(0.68, v))
     return best
 
 
