@@ -57,7 +57,7 @@ if ($props -and $props.Thumbnail) {
         $thumbB64 = [Convert]::ToBase64String($bytes)
     } catch {}
 }
-@{ title = [string]$title; artist = [string]$artist; playing = ($status -eq 'Playing'); pos = [math]::Round($posSec, 2); dur = [math]::Round($durSec, 2); thumb = $thumbB64 } | ConvertTo-Json -Compress
+@{ title = [string]$title; artist = [string]$artist; status = [string]$status; playing = ($status -eq 'Playing'); pos = [math]::Round($posSec, 2); dur = [math]::Round($durSec, 2); thumb = $thumbB64 } | ConvertTo-Json -Compress
 """
 
 _PS_SMTC_B64 = base64.b64encode(_PS_SMTC_SCRIPT.encode("utf-16-le")).decode("ascii")
@@ -213,11 +213,12 @@ class MediaController(QObject):
 
         title = str(data.get("title") or "").strip()
         artist = str(data.get("artist") or "").strip()
+        status = str(data.get("status") or "").strip()
         playing = bool(data.get("playing", False))
         pos_sec = float(data.get("pos") or 0.0)
         dur_sec = float(data.get("dur") or 0.0)
         thumb_b64 = str(data.get("thumb") or "")
-        has_sess = bool(title or artist)
+        has_sess = bool(title or artist) and status not in {"Stopped", "Closed"}
         thumb_sig = f"{len(thumb_b64)}:{thumb_b64[:24]}" if thumb_b64 else ""
 
         changed = False
