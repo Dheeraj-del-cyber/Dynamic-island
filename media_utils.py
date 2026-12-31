@@ -19,7 +19,7 @@ VK_MEDIA_NEXT_TRACK = 0xB0
 VK_MEDIA_PREV_TRACK = 0xB1
 VK_MEDIA_PLAY_PAUSE = 0xB3
 
-_PS_SMTC_SCRIPT = r"""
+_PS_WINRT_PRELUDE = r"""
 $ErrorActionPreference = 'SilentlyContinue'
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
 $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
@@ -34,16 +34,15 @@ function Await($WinRtTask, $ResultType) {
 [Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager,Windows.Media.Control,ContentType=WindowsRuntime] | Out-Null
 $mgr = Await ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]::RequestAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager])
 $session = $mgr.GetCurrentSession()
+"""
+
+_PS_SMTC_SCRIPT = _PS_WINRT_PRELUDE + r"""
 if (-not $session) { Write-Output '{}'; exit 0 }
 $pb = $session.GetPlaybackInfo()
 $status = if ($pb) { $pb.PlaybackStatus.ToString() } else { '' }
 $tl = $session.GetTimelineProperties()
-$posSec = 0.0
-$durSec = 0.0
-if ($tl) {
-    $durSec = [math]::Max(0.0, ($tl.EndTime - $tl.StartTime).TotalSeconds)
-    $posSec = [math]::Max(0.0, ($tl.Position - $tl.StartTime).TotalSeconds)
-}
+$posSec = if ($tl) { [math]::Max(0.0, ($tl.Position - $tl.StartTime).TotalSeconds) } else { 0.0 }
+$durSec = if ($tl) { [math]::Max(0.0, ($tl.EndTime - $tl.StartTime).TotalSeconds) } else { 0.0 }
 $props = Await ($session.TryGetMediaPropertiesAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionMediaProperties])
 $title = if ($props) { $props.Title } else { '' }
 $artist = if ($props) { $props.Artist } else { '' }
@@ -58,31 +57,12 @@ if ($props -and $props.Thumbnail) {
         $thumbB64 = [Convert]::ToBase64String($bytes)
     } catch {}
 }
-@{
-    title = [string]$title
-    artist = [string]$artist
-    playing = ($status -eq 'Playing')
-    pos = [math]::Round($posSec, 2)
-    dur = [math]::Round($durSec, 2)
-    thumb = $thumbB64
-} | ConvertTo-Json -Compress
+@{ title = [string]$title; artist = [string]$artist; playing = ($status -eq 'Playing'); pos = [math]::Round($posSec, 2); dur = [math]::Round($durSec, 2); thumb = $thumbB64 } | ConvertTo-Json -Compress
 """
 
-_PS_SEEK_TEMPLATE = r"""
-$ErrorActionPreference = 'SilentlyContinue'
-Add-Type -AssemblyName System.Runtime.WindowsRuntime
-$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
-    $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
-})[0]
-function Await($WinRtTask, $ResultType) {
-    $asTask = $asTaskGeneric.MakeGenericMethod($ResultType)
-    $netTask = $asTask.Invoke($null, @($WinRtTask))
-    $netTask.Wait(-1) | Out-Null
-    $netTask.Result
-}
-[Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager,Windows.Media.Control,ContentType=WindowsRuntime] | Out-Null
-$mgr = Await ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]::RequestAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager])
-$session = $mgr.GetCurrentSession()
+_PS_SMTC_B64 = base64.b64encode(_PS_SMTC_SCRIPT.encode("utf-16-le")).decode("ascii")
+
+_PS_SEEK_TEMPLATE = _PS_WINRT_PRELUDE + r"""
 if ($session) {
     $tl = $session.GetTimelineProperties()
     $startTicks = if ($tl) { $tl.StartTime.Ticks } else { 0 }
@@ -219,9 +199,8 @@ class MediaController(QObject):
 
     def _query_smtc(self) -> None:
         try:
-            encoded = base64.b64encode(_PS_SMTC_SCRIPT.encode("utf-16-le")).decode("ascii")
             proc = subprocess.run(
-                ["powershell", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-EncodedCommand", encoded],
+                ["powershell", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-EncodedCommand", _PS_SMTC_B64],
                 capture_output=True,
                 text=True,
                 timeout=4,

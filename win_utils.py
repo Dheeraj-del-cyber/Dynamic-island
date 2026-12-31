@@ -671,7 +671,7 @@ def set_startup_enabled(enabled: bool, script_path: Path) -> bool:
             if enabled:
                 pythonw = Path(sys.executable).with_name("pythonw.exe")
                 exe = str(pythonw if pythonw.exists() else sys.executable)
-                cmd = f'"{exe}" "{script_path}"'
+                cmd = f'"{exe}" -B "{script_path}"'
                 winreg.SetValueEx(key, APP_RUN_NAME, 0, winreg.REG_SZ, cmd)
             else:
                 try:

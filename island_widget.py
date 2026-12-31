@@ -594,26 +594,28 @@ class DynamicIslandWidget(QWidget):
         if not self._music_timer.isActive():
             self._music_timer.start()
 
+    @staticmethod
+    def _step_spring(pos: float, vel: float, target: float, dt: float, w0: float, zeta: float) -> tuple[float, float]:
+        sub_dt = dt * 0.5
+        for _ in range(2):
+            accel = -(w0 * w0) * (pos - target) - (2.0 * zeta * w0) * vel
+            vel += accel * sub_dt
+            pos += vel * sub_dt
+        return pos, vel
+
     def _tick_music_morph(self) -> None:
         now = time.monotonic()
         dt = max(0.002, min(0.032, now - self._music_morph_ts))
         self._music_morph_ts = now
 
         target = 1.0 if self._music_player_mode else 0.0
-        w0 = 20.0
-        zeta = 0.78 if target > 0.5 else 0.92
-        sub_dt = dt * 0.5
-        for _ in range(2):
-            accel = -(w0 * w0) * (self._music_morph - target) - (2.0 * zeta * w0) * self._music_morph_vel
-            self._music_morph_vel += accel * sub_dt
-            self._music_morph += self._music_morph_vel * sub_dt
-
-        target_art = 1.0 if self._media.is_playing else 0.85
-        self._art_scale += (target_art - self._art_scale) * 0.25
+        self._music_morph, self._music_morph_vel = self._step_spring(
+            self._music_morph, self._music_morph_vel, target, dt, 20.0, 0.78 if target > 0.5 else 0.92
+        )
+        self._art_scale += ((1.0 if self._media.is_playing else 0.85) - self._art_scale) * 0.25
 
         if abs(self._music_morph - target) < 0.0015 and abs(self._music_morph_vel) < 0.02:
-            self._music_morph = target
-            self._music_morph_vel = 0.0
+            self._music_morph, self._music_morph_vel = target, 0.0
             self._music_timer.stop()
 
         self._sync_acrylic_blur()
@@ -713,11 +715,26 @@ class DynamicIslandWidget(QWidget):
         was_kb = self._keyboard_mode
         prev_fg = self._prev_fg_hwnd
         self._exit_keyboard_mode()
+        self._brightness_dragging = False
+        self._timeline_dragging = False
+        self._drag_tab_idx = -1
+        self._drag_start_pos = None
+        self._dragging_tab = False
+        self._drag_reordered = False
         if not self._is_expanded and not self._is_animating():
             return
         self._is_expanded = False
         self._hovered_tab_idx = -1
         self._hovered_action = ""
+        self._hovered_media_btn = ""
+        self._hovered_timer_btn = ""
+        self._brightness_hover = ""
+        self._brightness_dragging = False
+        self._timeline_dragging = False
+        self._drag_tab_idx = -1
+        self._drag_start_pos = None
+        self._dragging_tab = False
+        self._drag_reordered = False
         self._dock_mouse_x = None
         self._start_animation(0.0, expanding=False)
         if was_kb and prev_fg:
@@ -864,14 +881,14 @@ class DynamicIslandWidget(QWidget):
         self._spring_last_ts = now
 
         duration_s = max(0.12, int(self.config["behavior"].get("animation_duration_ms", 280)) / 1000.0)
-        w0 = 6.2 / duration_s
-        zeta = 0.72 if self._spring_target > 0.5 else 0.94
-
-        sub_dt = dt * 0.5
-        for _ in range(2):
-            accel = -(w0 * w0) * (self._progress - self._spring_target) - (2.0 * zeta * w0) * self._spring_vel
-            self._spring_vel += accel * sub_dt
-            self._progress += self._spring_vel * sub_dt
+        self._progress, self._spring_vel = self._step_spring(
+            self._progress,
+            self._spring_vel,
+            self._spring_target,
+            dt,
+            6.2 / duration_s,
+            0.72 if self._spring_target > 0.5 else 0.94,
+        )
 
         if abs(self._progress - self._spring_target) < 0.0012 and abs(self._spring_vel) < 0.015:
             self._spring_timer.stop()
@@ -897,7 +914,7 @@ class DynamicIslandWidget(QWidget):
         self.update()
 
     def _maybe_collapse(self) -> None:
-        if self._is_pinned or self._brightness_dragging or self._menu_open:
+        if self._is_pinned or self._brightness_dragging or self._timeline_dragging or self._menu_open:
             return
         local_pos = self.mapFromGlobal(QCursor.pos())
         if not self._pill_rect().adjusted(-6, -6, 6, 8).contains(QPointF(local_pos)):
@@ -977,6 +994,7 @@ class DynamicIslandWidget(QWidget):
             self.config["behavior"].get("expand_on_hover", True)
             and not self._is_pinned
             and not self._brightness_dragging
+            and not self._timeline_dragging
             and not self._menu_open
         ):
             delay = int(self.config["behavior"].get("collapse_delay_ms", 160))
@@ -1235,6 +1253,13 @@ class DynamicIslandWidget(QWidget):
         if event.button() == Qt.MouseButton.LeftButton and self._timeline_dragging:
             self._timeline_dragging = False
             self.update()
+            if (
+                self.config["behavior"].get("expand_on_hover", True)
+                and not self._is_pinned
+                and not self._pill_rect().contains(QPointF(event.position()))
+            ):
+                delay = int(self.config["behavior"].get("collapse_delay_ms", 160))
+                self._collapse_timer.start(max(40, delay))
             super().mouseReleaseEvent(event)
             return
 
@@ -1347,6 +1372,19 @@ class DynamicIslandWidget(QWidget):
             self.update()
         event.acceptProposedAction()
 
+    def _exec_menu(self, menu: QMenu, global_pos) -> Any:
+        self._menu_open = True
+        self._collapse_timer.stop()
+        try:
+            return menu.exec(global_pos)
+        finally:
+            self._menu_open = False
+
+    def _schedule_menu_collapse(self) -> None:
+        if self.config["behavior"].get("expand_on_hover", True) and not self._is_pinned:
+            delay = int(self.config["behavior"].get("collapse_delay_ms", 160))
+            self._collapse_timer.start(max(40, delay))
+
     def _show_tab_context_menu(self, idx: int, global_pos) -> None:
         tabs = self.config.get("tabs", [])
         if not (0 <= idx < len(tabs)):
@@ -1360,13 +1398,7 @@ class DynamicIslandWidget(QWidget):
         menu.addSeparator()
         settings_act = menu.addAction("Customize Island...")
 
-        self._menu_open = True
-        self._collapse_timer.stop()
-        try:
-            chosen = menu.exec(global_pos)
-        finally:
-            self._menu_open = False
-
+        chosen = self._exec_menu(menu, global_pos)
         if chosen == open_act:
             launch_target(tab.get("action_type", "url"), tab.get("target", ""))
         elif chosen == edit_act:
@@ -1375,10 +1407,7 @@ class DynamicIslandWidget(QWidget):
             self.remove_tab_requested.emit(idx)
         elif chosen == settings_act:
             self.open_settings_requested.emit()
-
-        if self.config["behavior"].get("expand_on_hover", True) and not self._is_pinned:
-            delay = int(self.config["behavior"].get("collapse_delay_ms", 160))
-            self._collapse_timer.start(max(40, delay))
+        self._schedule_menu_collapse()
 
     def _populate_timer_menu(self, menu: QMenu) -> dict[Any, Any]:
         actions: dict[Any, Any] = {}
@@ -1395,12 +1424,7 @@ class DynamicIslandWidget(QWidget):
         menu = QMenu(self)
         menu.setStyleSheet(self._menu_stylesheet())
         actions = self._populate_timer_menu(menu)
-        self._menu_open = True
-        self._collapse_timer.stop()
-        try:
-            chosen = menu.exec(global_pos)
-        finally:
-            self._menu_open = False
+        chosen = self._exec_menu(menu, global_pos)
         if chosen in actions:
             kind, arg = actions[chosen]
             if kind == "toggle":
@@ -1409,6 +1433,7 @@ class DynamicIslandWidget(QWidget):
                 self.stop_timer()
             elif kind == "start":
                 self.start_timer(*arg)
+        self._schedule_menu_collapse()
 
     def _show_island_context_menu(self, global_pos) -> None:
         menu = QMenu(self)
@@ -1423,13 +1448,7 @@ class DynamicIslandWidget(QWidget):
         hide_act = menu.addAction("Hide Island")
         quit_act = menu.addAction("Quit")
 
-        self._menu_open = True
-        self._collapse_timer.stop()
-        try:
-            chosen = menu.exec(global_pos)
-        finally:
-            self._menu_open = False
-
+        chosen = self._exec_menu(menu, global_pos)
         if chosen == pin_act:
             self._is_pinned = not self._is_pinned
             if self._is_pinned:
@@ -1451,10 +1470,7 @@ class DynamicIslandWidget(QWidget):
             self.set_manually_hidden(True)
         elif chosen == quit_act:
             self.quit_requested.emit()
-
-        if self.config["behavior"].get("expand_on_hover", True) and not self._is_pinned:
-            delay = int(self.config["behavior"].get("collapse_delay_ms", 160))
-            self._collapse_timer.start(max(40, delay))
+        self._schedule_menu_collapse()
 
     @staticmethod
     def _menu_stylesheet() -> str:
@@ -1724,6 +1740,14 @@ class DynamicIslandWidget(QWidget):
         else:
             self._tab_rects = []
             self._action_rects = {}
+            self._media_rects = {}
+            self._timer_rects = {}
+            self._timeline_rect = QRectF()
+            self._bright_capsule_rect = QRectF()
+            self._capsule_mode_rect = QRectF()
+            self._bright_track_rect = QRectF()
+            self._bright_down_rect = QRectF()
+            self._bright_up_rect = QRectF()
 
         painter.restore()
 
