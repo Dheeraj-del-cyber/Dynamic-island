@@ -537,6 +537,20 @@ class SettingsDialog(QDialog):
             lambda v: self._set_cfg("appearance", "show_brightness", v)
         )
         dim_form.addRow(self.brightness_chk)
+
+        self.volume_chk = QCheckBox("Enable System Volume toggle on control capsule")
+        self.volume_chk.setChecked(bool(self.config["appearance"].get("show_volume", True)))
+        self.volume_chk.toggled.connect(
+            lambda v: self._set_cfg("appearance", "show_volume", v)
+        )
+        dim_form.addRow(self.volume_chk)
+
+        self.media_chk = QCheckBox("Show Live Media / Now Playing pill & visualizer")
+        self.media_chk.setChecked(bool(self.config["appearance"].get("show_media", True)))
+        self.media_chk.toggled.connect(
+            lambda v: self._set_cfg("appearance", "show_media", v)
+        )
+        dim_form.addRow(self.media_chk)
         layout.addWidget(dim_box)
         layout.addStretch()
 

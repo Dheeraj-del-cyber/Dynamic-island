@@ -39,6 +39,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "show_mini_dots_collapsed": True,
         "collapsed_font_size": 11,
         "show_brightness": True,
+        "show_volume": True,
+        "show_media": True,
     },
     "clock": {
         "use_24h": False,
