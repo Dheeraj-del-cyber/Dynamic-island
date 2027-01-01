@@ -5,4 +5,4 @@ pyw = "C:\Program Files\Python311\pythonw.exe"
 If Not fso.FileExists(pyw) Then
     pyw = "pythonw.exe"
 End If
-objShell.Run """" & pyw & """ """ & strDir & "\main.py""", 0, False
+objShell.Run """" & pyw & """ -B """ & strDir & "\main.py""", 0, False

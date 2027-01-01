@@ -100,6 +100,7 @@ THEME_PRESETS: dict[str, dict[str, Any]] = {
     "Frosted Glass": {
         "frosted_glass": True,
         "liquid_glass": False,
+        "prism_glass": False,
         "bg_color": "#141620",
         "bg_opacity": 165,
         "border_color": "#FFFFFF",
@@ -114,6 +115,8 @@ THEME_PRESETS: dict[str, dict[str, Any]] = {
     },
     "Obsidian Glass": {
         "frosted_glass": False,
+        "liquid_glass": False,
+        "prism_glass": False,
         "bg_color": "#0B0B10",
         "bg_opacity": 240,
         "border_color": "#2C2C38",
@@ -127,44 +130,68 @@ THEME_PRESETS: dict[str, dict[str, Any]] = {
         "tile_hover_opacity": 235,
     },
     "Midnight Indigo": {
+        "frosted_glass": False,
+        "liquid_glass": False,
+        "prism_glass": False,
         "bg_color": "#0C1022",
         "bg_opacity": 236,
         "border_color": "#2C3866",
+        "border_opacity": 210,
         "text_color": "#EEF2FF",
         "muted_text_color": "#93A2CE",
         "accent_color": "#6366F1",
         "tile_bg_color": "#161D3B",
+        "tile_bg_opacity": 205,
         "tile_hover_color": "#222C54",
+        "tile_hover_opacity": 235,
     },
     "Emerald Stealth": {
+        "frosted_glass": False,
+        "liquid_glass": False,
+        "prism_glass": False,
         "bg_color": "#07130F",
         "bg_opacity": 240,
         "border_color": "#1A4234",
+        "border_opacity": 210,
         "text_color": "#ECFDF5",
         "muted_text_color": "#7EB6A0",
         "accent_color": "#10B981",
         "tile_bg_color": "#0F241D",
+        "tile_bg_opacity": 205,
         "tile_hover_color": "#17362B",
+        "tile_hover_opacity": 235,
     },
     "Crimson Neon": {
+        "frosted_glass": False,
+        "liquid_glass": False,
+        "prism_glass": False,
         "bg_color": "#14090E",
         "bg_opacity": 242,
         "border_color": "#4B1E31",
+        "border_opacity": 210,
         "text_color": "#FFF1F5",
         "muted_text_color": "#C28EA2",
         "accent_color": "#FF2D55",
         "tile_bg_color": "#231119",
+        "tile_bg_opacity": 205,
         "tile_hover_color": "#341925",
+        "tile_hover_opacity": 235,
     },
     "Frosted Light": {
+        "frosted_glass": False,
+        "liquid_glass": False,
+        "prism_glass": False,
         "bg_color": "#F2F2F7",
         "bg_opacity": 235,
         "border_color": "#C7C7D1",
+        "border_opacity": 210,
         "text_color": "#111116",
         "muted_text_color": "#555562",
         "accent_color": "#007AFF",
         "tile_bg_color": "#E2E2EA",
+        "tile_bg_opacity": 205,
         "tile_hover_color": "#D3D3DF",
+        "tile_hover_opacity": 235,
     },
 }
 
@@ -777,8 +804,21 @@ class SettingsDialog(QDialog):
         self._emit_apply()
 
     def _toggle_startup(self, enabled: bool) -> None:
-        set_startup_enabled(enabled, self._script_path)
-        self.config["behavior"]["launch_at_startup"] = enabled
+        applied = set_startup_enabled(enabled, self._script_path)
+        actual = is_startup_enabled()
+        self.config["behavior"]["launch_at_startup"] = actual if applied else is_startup_enabled()
+        for checkbox in self.findChildren(QCheckBox):
+            if checkbox.text() == "Launch automatically when Windows starts":
+                checkbox.blockSignals(True)
+                checkbox.setChecked(actual)
+                checkbox.blockSignals(False)
+                break
+        if not applied:
+            QMessageBox.warning(
+                self,
+                "Startup Setting",
+                "Windows rejected the startup registry change. The setting was not applied.",
+            )
         self._emit_apply()
 
     def _reset_defaults(self) -> None:
@@ -789,5 +829,9 @@ class SettingsDialog(QDialog):
         )
         if ans == QMessageBox.StandardButton.Yes:
             self.config = reset_config()
+            set_startup_enabled(
+                bool(self.config["behavior"].get("launch_at_startup", True)),
+                self._script_path,
+            )
             self._emit_apply()
             self.close()

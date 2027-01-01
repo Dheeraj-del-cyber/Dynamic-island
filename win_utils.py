@@ -645,6 +645,18 @@ class VolumeController:
             self._ep_vol = None
         return new_mute
 
+    def close(self) -> None:
+        if self._ep_vol is not None:
+            try:
+                vt = ctypes.cast(self._ep_vol, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+                ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)(vt[2])(self._ep_vol)
+            except Exception:
+                pass
+            self._ep_vol = None
+
+    def __del__(self) -> None:
+        self.close()
+
 
 def is_startup_enabled() -> bool:
     """Check if Dynamic Island is registered in Windows Startup."""
@@ -671,7 +683,7 @@ def set_startup_enabled(enabled: bool, script_path: Path) -> bool:
             if enabled:
                 pythonw = Path(sys.executable).with_name("pythonw.exe")
                 exe = str(pythonw if pythonw.exists() else sys.executable)
-                cmd = f'"{exe}" "{script_path}"'
+                cmd = f'"{exe}" -B "{script_path}"'
                 winreg.SetValueEx(key, APP_RUN_NAME, 0, winreg.REG_SZ, cmd)
             else:
                 try:
