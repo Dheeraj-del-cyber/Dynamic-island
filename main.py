@@ -114,12 +114,25 @@ class DynamicIslandApp:
 
     def apply_and_save(self, new_config: dict) -> None:
         self.config = new_config
-        save_config(self.config, CONFIG_PATH)
+        saved = save_config(self.config, CONFIG_PATH)
         self.island.apply_config(self.config)
+        want_startup = bool(self.config["behavior"].get("launch_at_startup", True))
+        if want_startup != is_startup_enabled():
+            set_startup_enabled(want_startup, Path(__file__).resolve())
+        if not saved:
+            self.tray.showMessage(
+                "Dynamic Island",
+                "Could not save config.json. The change will apply until the app exits.",
+                QSystemTrayIcon.MessageIcon.Warning,
+                5000,
+            )
 
     def reload_from_disk(self) -> None:
         self.config = load_config(CONFIG_PATH)
         self.island.apply_config(self.config)
+        want_startup = bool(self.config["behavior"].get("launch_at_startup", True))
+        if want_startup != is_startup_enabled():
+            set_startup_enabled(want_startup, Path(__file__).resolve())
 
     def open_settings(self) -> None:
         if self._settings_dlg is not None:

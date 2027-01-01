@@ -277,6 +277,12 @@ class DynamicIslandWidget(QWidget):
         self._fg_hook.stop()
         self._fullscreen_timer.stop()
         self._clock_timer.stop()
+        self._hover_timer.stop()
+        self._collapse_timer.stop()
+        self._flash_timer.stop()
+        self._dock_timer.stop()
+        self._spring_timer.stop()
+        self._anim.stop()
         self._wave_timer.stop()
         self._music_timer.stop()
         self._compact_music_timer.stop()
@@ -808,7 +814,6 @@ class DynamicIslandWidget(QWidget):
             return
         self._keyboard_mode = False
         self._kb_selected_idx = -1
-        self._prev_fg_hwnd = 0
         if self.winId():
             set_no_activate(int(self.winId()), True)
 
@@ -846,11 +851,16 @@ class DynamicIslandWidget(QWidget):
         if not (0 <= idx < len(tabs)):
             return
         tab = tabs[idx]
+        was_kb = self._keyboard_mode
+        prev_fg = self._prev_fg_hwnd
         self._flash_tab_idx = idx
         self._flash_timer.start(160)
         self.update()
         launch_target(tab.get("action_type", "url"), tab.get("target", ""))
         self._exit_keyboard_mode()
+        self._prev_fg_hwnd = 0
+        if was_kb and prev_fg:
+            restore_foreground_hwnd(prev_fg)
         if not self._is_pinned:
             self._collapse_timer.start(180)
 
@@ -897,7 +907,11 @@ class DynamicIslandWidget(QWidget):
     def focusOutEvent(self, event: QFocusEvent) -> None:  # noqa: N802
         super().focusOutEvent(event)
         if self._keyboard_mode and (time.monotonic() - self._kb_opened_at) > 0.25:
+            prev_fg = self._prev_fg_hwnd
             self._exit_keyboard_mode()
+            self._prev_fg_hwnd = 0
+            if prev_fg:
+                restore_foreground_hwnd(prev_fg)
             if not self._is_pinned:
                 self._collapse_timer.start(80)
 

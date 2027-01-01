@@ -96,6 +96,7 @@ class MediaController(QObject):
     """Non-blocking Windows SMTC media session poller & transport controller."""
 
     media_updated = pyqtSignal()
+    artwork_ready = pyqtSignal(str)
 
     def __init__(self) -> None:
         super().__init__()
@@ -114,6 +115,7 @@ class MediaController(QObject):
         self._wake_event = threading.Event()
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
+        self.artwork_ready.connect(self._apply_thumbnail)
 
     def start(self) -> None:
         if sys.platform != "win32" or (self._thread and self._thread.is_alive()):
@@ -182,6 +184,29 @@ class MediaController(QObject):
 
         threading.Thread(target=_do_seek, daemon=True).start()
 
+    def _apply_thumbnail(self, thumb_b64: str) -> None:
+        """Decode artwork on Qt's main thread to avoid cross-thread QPixmap access."""
+        new_pm: QPixmap | None = None
+        new_accent = QColor("#FA2D48")
+        if thumb_b64:
+            try:
+                img = QImage()
+                if img.loadFromData(base64.b64decode(thumb_b64)):
+                    new_accent = _extract_accent_color(img)
+                    new_pm = QPixmap.fromImage(img).scaled(
+                        96,
+                        96,
+                        Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                        Qt.TransformationMode.SmoothTransformation,
+                    )
+            except Exception:
+                new_pm = None
+                new_accent = QColor("#FA2D48")
+        with self._lock:
+            self.artwork = new_pm
+            self.accent_color = new_accent
+        self.media_updated.emit()
+
     def next_track(self) -> None:
         send_media_key(VK_MEDIA_NEXT_TRACK)
         threading.Timer(0.45, self.refresh_now).start()
@@ -215,34 +240,20 @@ class MediaController(QObject):
         artist = str(data.get("artist") or "").strip()
         status = str(data.get("status") or "").strip()
         playing = bool(data.get("playing", False))
-        pos_sec = float(data.get("pos") or 0.0)
-        dur_sec = float(data.get("dur") or 0.0)
+        try:
+            pos_sec = float(data.get("pos") or 0.0)
+        except (TypeError, ValueError):
+            pos_sec = 0.0
+        try:
+            dur_sec = float(data.get("dur") or 0.0)
+        except (TypeError, ValueError):
+            dur_sec = 0.0
         thumb_b64 = str(data.get("thumb") or "")
         has_sess = bool(title or artist) and status not in {"Stopped", "Closed"}
         thumb_sig = f"{len(thumb_b64)}:{thumb_b64[:24]}" if thumb_b64 else ""
 
         changed = False
-        new_pm: QPixmap | None = self.artwork
-        new_accent: QColor = self.accent_color
-        if thumb_sig != self._last_thumb_sig:
-            if thumb_b64:
-                try:
-                    img = QImage()
-                    if img.loadFromData(base64.b64decode(thumb_b64)):
-                        new_accent = _extract_accent_color(img)
-                        pm = QPixmap.fromImage(img).scaled(
-                            96, 96, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation
-                        )
-                        new_pm = pm
-                    else:
-                        new_pm = None
-                        new_accent = QColor("#FA2D48")
-                except Exception:
-                    new_pm = None
-                    new_accent = QColor("#FA2D48")
-            else:
-                new_pm = None
-                new_accent = QColor("#FA2D48")
+        artwork_changed = thumb_sig != self._last_thumb_sig
 
         now_ts = time.monotonic()
         with self._lock:
@@ -252,20 +263,21 @@ class MediaController(QObject):
                 or artist != self.artist
                 or playing != self.is_playing
                 or has_sess != self.has_session
-                or thumb_sig != self._last_thumb_sig
+                or artwork_changed
                 or pos_drifted
             ):
                 self.title = title
                 self.artist = artist
                 self.is_playing = playing
                 self.has_session = has_sess
-                self.artwork = new_pm
-                self.accent_color = new_accent
                 self.position_sec = pos_sec
                 self.duration_sec = dur_sec
                 self._pos_synced_at = now_ts
-                self._last_thumb_sig = thumb_sig
+                if artwork_changed:
+                    self._last_thumb_sig = thumb_sig
                 changed = True
 
+        if artwork_changed:
+            self.artwork_ready.emit(thumb_b64)
         if changed:
             self.media_updated.emit()

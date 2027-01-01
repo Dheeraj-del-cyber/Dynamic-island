@@ -804,8 +804,21 @@ class SettingsDialog(QDialog):
         self._emit_apply()
 
     def _toggle_startup(self, enabled: bool) -> None:
-        set_startup_enabled(enabled, self._script_path)
-        self.config["behavior"]["launch_at_startup"] = enabled
+        applied = set_startup_enabled(enabled, self._script_path)
+        actual = is_startup_enabled()
+        self.config["behavior"]["launch_at_startup"] = actual if applied else is_startup_enabled()
+        for checkbox in self.findChildren(QCheckBox):
+            if checkbox.text() == "Launch automatically when Windows starts":
+                checkbox.blockSignals(True)
+                checkbox.setChecked(actual)
+                checkbox.blockSignals(False)
+                break
+        if not applied:
+            QMessageBox.warning(
+                self,
+                "Startup Setting",
+                "Windows rejected the startup registry change. The setting was not applied.",
+            )
         self._emit_apply()
 
     def _reset_defaults(self) -> None:

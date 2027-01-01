@@ -141,9 +141,13 @@ def load_config(path: Path = CONFIG_PATH) -> dict[str, Any]:
         return copy.deepcopy(DEFAULT_CONFIG)
 
 
-def save_config(config: dict[str, Any], path: Path = CONFIG_PATH) -> None:
+def save_config(config: dict[str, Any], path: Path = CONFIG_PATH) -> bool:
     """Persist config dictionary cleanly to JSON."""
-    path.write_text(json.dumps(config, indent=2, ensure_ascii=False), encoding="utf-8")
+    try:
+        path.write_text(json.dumps(config, indent=2, ensure_ascii=False), encoding="utf-8")
+        return True
+    except OSError:
+        return False
 
 
 def reset_config(path: Path = CONFIG_PATH) -> dict[str, Any]:
